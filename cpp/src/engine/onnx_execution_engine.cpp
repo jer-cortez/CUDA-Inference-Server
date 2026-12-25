@@ -19,7 +19,9 @@ namespace cuda_db {
 struct OnnxExecutionEngine::Impl {
     Ort::Env env;
     Ort::SessionOptions session_options;
-    Ort::Session session{nullptr};
+    // One per entry in batch_buckets, in the same order, so each session only
+    // ever sees one shape and keeps its plan. Never empty after construction.
+    std::vector<Ort::Session> sessions;
     Ort::MemoryInfo memory_info{nullptr};
 
     // Device-resident path. cuda_memory_info describes device memory to ORT so
@@ -44,6 +46,8 @@ struct OnnxExecutionEngine::Impl {
     // input/output names are copied into std::string in the constructor
     // instead, and the allocated originals are released right after.
     Impl() : env{ORT_LOGGING_LEVEL_WARNING, "cuda_db"} {}
+
+    Ort::Session& session_for(std::size_t padded_batch, const std::vector<std::size_t>& buckets);
 
     ~Impl() {
         if (stream != nullptr) {
@@ -122,8 +126,10 @@ OnnxExecutionEngine::OnnxExecutionEngine(Options options)
         impl_->session_options.SetGraphOptimizationLevel(
             GraphOptimizationLevel::ORT_ENABLE_ALL);
 
-        impl_->session = Ort::Session{impl_->env, options_.model_path.c_str(),
-                                      impl_->session_options};
+        // The first session also answers what the model looks like; the rest
+        // are created once that has been checked.
+        impl_->sessions.emplace_back(impl_->env, options_.model_path.c_str(),
+                                     impl_->session_options);
         impl_->memory_info =
             Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         return 0;
@@ -171,6 +177,8 @@ OnnxExecutionEngine::OnnxExecutionEngine(Options options)
         }
     }
 
+    create_bucket_sessions();
+
     if (options_.use_io_binding) {
         allocate_device_buffers();
     }
@@ -189,8 +197,9 @@ OnnxExecutionEngine::OnnxExecutionEngine(Options options)
  */
 void OnnxExecutionEngine::read_model_signature() {
     translate_ort_errors("failed to read the model's inputs and outputs", [&] {
-        const std::size_t inputs = impl_->session.GetInputCount();
-        const std::size_t outputs = impl_->session.GetOutputCount();
+        const Ort::Session& session = impl_->sessions.front();
+        const std::size_t inputs = session.GetInputCount();
+        const std::size_t outputs = session.GetOutputCount();
         if (inputs != 1 || outputs != 1) {
             throw InferenceError("model must have exactly one input and one output, found " +
                                  std::to_string(inputs) + " and " + std::to_string(outputs));
@@ -199,8 +208,8 @@ void OnnxExecutionEngine::read_model_signature() {
         Ort::AllocatorWithDefaultOptions allocator;
         // Locals, not members: the std::string assignments below copy the
         // characters, so the ORT-allocated buffers can be freed on scope exit.
-        const Ort::AllocatedStringPtr input = impl_->session.GetInputNameAllocated(0, allocator);
-        const Ort::AllocatedStringPtr output = impl_->session.GetOutputNameAllocated(0, allocator);
+        const Ort::AllocatedStringPtr input = session.GetInputNameAllocated(0, allocator);
+        const Ort::AllocatedStringPtr output = session.GetOutputNameAllocated(0, allocator);
         input_name_ = input.get();
         output_name_ = output.get();
 
@@ -214,16 +223,34 @@ void OnnxExecutionEngine::read_model_signature() {
             }
             return type.GetTensorTypeAndShapeInfo().GetShape();
         };
-        const Ort::TypeInfo input_type = impl_->session.GetInputTypeInfo(0);
-        const Ort::TypeInfo output_type = impl_->session.GetOutputTypeInfo(0);
+        const Ort::TypeInfo input_type = session.GetInputTypeInfo(0);
+        const Ort::TypeInfo output_type = session.GetOutputTypeInfo(0);
 
+        const std::vector<std::int64_t> input_shape = float_shape(input_type, input_name_);
+        options_.batch_buckets =
+            fit_buckets_to_model(input_shape, std::move(options_.batch_buckets));
         geometry_ = resolve_geometry(
-            float_shape(input_type, input_name_), float_shape(output_type, output_name_),
+            input_shape, float_shape(output_type, output_name_),
             {options_.input_shape, options_.input_elems, options_.output_elems},
             options_.batch_buckets);
         options_.input_shape = geometry_.input_shape;
         options_.input_elems = geometry_.input_elems;
         options_.output_elems = geometry_.output_elems;
+        return 0;
+    });
+}
+
+/**
+ * @brief Creates the remaining sessions, so there is one per batch bucket.
+ * @details A session that cannot be created (typically GPU memory) fails
+ * construction: lowering max_batch_size is the way to need fewer of them.
+ */
+void OnnxExecutionEngine::create_bucket_sessions() {
+    translate_ort_errors("failed to create a session per batch size", [&] {
+        while (impl_->sessions.size() < options_.batch_buckets.size()) {
+            impl_->sessions.emplace_back(impl_->env, options_.model_path.c_str(),
+                                         impl_->session_options);
+        }
         return 0;
     });
 }
@@ -308,6 +335,14 @@ void OnnxExecutionEngine::warm_buckets() {
     }
 }
 
+// Oversized batches share the largest bucket's session and make it re-plan.
+Ort::Session& OnnxExecutionEngine::Impl::session_for(
+    std::size_t padded_batch, const std::vector<std::size_t>& buckets) {
+    const auto bucket = std::lower_bound(buckets.begin(), buckets.end(), padded_batch);
+    const auto index = static_cast<std::size_t>(bucket - buckets.begin());
+    return sessions[std::min(index, sessions.size() - 1)];
+}
+
 // Defined here, not defaulted in the header, because Impl is incomplete there.
 OnnxExecutionEngine::~OnnxExecutionEngine() = default;
 
@@ -328,10 +363,10 @@ std::size_t OnnxExecutionEngine::bucket_for(std::size_t batch_size) const {
 /**
  * @brief Runs one batch through the model, padded to a bucket size.
  * @details The batch is padded up to the next configured bucket and the extra
- * output rows are dropped, so the session only ever sees a handful of input
- * shapes.
+ * output rows are dropped, and that bucket's own session runs it, so each
+ * session only ever sees one input shape.
  *
- * That padding is what makes dynamic batching viable here at all. An ORT
+ * That is what makes dynamic batching viable here at all. An ORT
  * dynamic-shape session re-plans per distinct shape; feeding it the raw batch
  * size (which varies on nearly every batch) measured 15.14 ms/request against
  * 1.44 ms/request at a fixed shape on an RTX A4000 -- a 10x penalty that left
@@ -435,11 +470,12 @@ std::vector<float> OnnxExecutionEngine::run_bound(const std::vector<float>& batc
 
         // Rebuilt per call rather than cached: the bound shape changes with the
         // bucket, and a stale binding would feed the model the previous extent.
-        Ort::IoBinding binding{impl_->session};
+        Ort::Session& session = impl_->session_for(padded_batch, options_.batch_buckets);
+        Ort::IoBinding binding{session};
         binding.BindInput(input_name_.c_str(), input_tensor);
         binding.BindOutput(output_name_.c_str(), output_tensor);
 
-        impl_->session.Run(Ort::RunOptions{nullptr}, binding);
+        session.Run(Ort::RunOptions{nullptr}, binding);
 
         cuda_check(cudaMemcpyAsync(impl_->host_output.data(), impl_->device_output.data(),
                                    output_floats * sizeof(float), cudaMemcpyDeviceToHost,
@@ -489,7 +525,8 @@ std::vector<float> OnnxExecutionEngine::run_host(const std::vector<float>& batch
         const char* output_names[] = {output_name_.c_str()};
 
         std::vector<Ort::Value> outputs =
-            impl_->session.Run(Ort::RunOptions{nullptr}, input_names, &input_tensor, 1,
+            impl_->session_for(padded_batch, options_.batch_buckets)
+                .Run(Ort::RunOptions{nullptr}, input_names, &input_tensor, 1,
                                output_names, 1);
 
         if (outputs.empty() || !outputs.front().IsTensor()) {

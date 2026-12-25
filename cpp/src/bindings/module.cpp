@@ -147,13 +147,11 @@ private:
 #ifdef CUDA_DB_ENABLE_ONNX
         cuda_db::OnnxExecutionEngine::Options options;
         options.model_path = config.model_path;
-        // One shape, equal to the largest batch the scheduler can produce, so
-        // every batch pads up to it and ORT never re-plans. Derived from the
-        // scheduler config rather than left at a default: a bucket smaller than
-        // max_batch_size would let oversized batches through unpadded, and a
-        // larger one would waste compute on every call. See the measurements in
-        // onnx_execution_engine.hpp for why a single shape is required.
-        options.batch_buckets = {config.max_batch_size};
+        // Ends at the largest batch the scheduler can produce: anything smaller
+        // would let oversized batches through unpadded, and anything larger
+        // would waste compute. The engine keeps one session per size; see the
+        // measurements in onnx_execution_engine.hpp for why.
+        options.batch_buckets = cuda_db::standard_batch_sizes(config.max_batch_size);
         options.input_shape = config.input_shape;
         options.input_elems = config.input_elems;
         options.output_elems = config.output_elems;

@@ -59,8 +59,8 @@ int main(int argc, char** argv) {
     const std::string model_path = argc > 1 ? argv[1] : "models/resnet50.onnx";
     // Second argument is the bucket set, so the padding policy can be explored
     // without a rebuild:
-    //   "1,2,4,8"  four shapes
-    //   "8"        one shape -- every batch padded to 8
+    //   "1,2,4,8"  four sizes, one session each
+    //   "8"        one size -- every batch padded to 8
     const std::string bucket_spec = argc > 2 ? argv[2] : "1,2,4,8";
     // Third argument toggles the device-resident path, so its effect can be
     // measured rather than assumed:

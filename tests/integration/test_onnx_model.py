@@ -155,6 +155,24 @@ async def test_serves_any_image_size_and_class_count(
             )
 
 
+async def test_switching_batch_sizes_stays_correct(client_for, tmp_path):
+    """Each batch size has its own session; every answer must still be right
+    when consecutive batches use different ones."""
+    model = tmp_path / "tiny.onnx"
+    model.write_bytes(classifier(3, 16, 16, 5))
+    images = np.random.default_rng(7).standard_normal((8, 3, 16, 16), dtype=np.float32)
+    async with client_for(RuntimeSettings(max_wait_ms=20, model_path=str(model))) as client:
+        for count in (8, 1, 3, 2, 8, 1, 5):
+            responses = await asyncio.gather(
+                *(client.post("/predict/raw", content=i.tobytes()) for i in images[:count])
+            )
+            for image, response in zip(images, responses):
+                assert response.status_code == 200
+                np.testing.assert_allclose(
+                    response.json()["output"], expected_output(image, 5), atol=1e-3
+                )
+
+
 async def test_dynamic_image_size_uses_configured_shape(client_for, tmp_path):
     model = tmp_path / "dynamic.onnx"
     model.write_bytes(classifier(3, "height", "width", 4))
@@ -173,6 +191,15 @@ async def test_fixed_batch_model_works_at_exactly_that_batch(client_for, tmp_pat
     async with client_for(RuntimeSettings(model_path=str(model), max_batch_size=1)) as client:
         response = await client.post("/predict/raw", content=bytes(3 * 8 * 8 * 4))
     assert response.status_code == 200
+
+
+async def test_fixed_batch_model_pads_smaller_batches(client_for, tmp_path):
+    model = tmp_path / "fixed8.onnx"
+    model.write_bytes(classifier(3, 8, 8, 4, batch=8))
+    image = np.random.default_rng(9).standard_normal((3, 8, 8), dtype=np.float32)
+    async with client_for(RuntimeSettings(model_path=str(model), max_batch_size=8)) as client:
+        response = await client.post("/predict/raw", content=image.tobytes())
+    np.testing.assert_allclose(response.json()["output"], expected_output(image, 4), atol=1e-3)
 
 
 @pytest.mark.parametrize(

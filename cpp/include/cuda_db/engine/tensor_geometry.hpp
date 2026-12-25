@@ -37,4 +37,14 @@ TensorGeometry resolve_geometry(const std::vector<std::int64_t>& model_input,
                                 const GeometryRequest& request,
                                 const std::vector<std::size_t>& batch_buckets);
 
+// Batch sizes worth keeping ready for a scheduler that emits 1..max_batch_size:
+// the powers of two below it, then the maximum itself.
+std::vector<std::size_t> standard_batch_sizes(std::size_t max_batch_size);
+
+// Narrows the buckets for a model exported with a fixed batch size equal to the
+// largest one: every batch must then be padded to exactly that. Any other fixed
+// size is left for resolve_geometry() to reject.
+std::vector<std::size_t> fit_buckets_to_model(const std::vector<std::int64_t>& model_input,
+                                              std::vector<std::size_t> batch_buckets);
+
 }  // namespace cuda_db

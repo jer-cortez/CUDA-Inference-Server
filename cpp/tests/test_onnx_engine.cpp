@@ -222,9 +222,29 @@ TEST(OnnxEngineTest, BucketForRoundsUpToConfiguredSizes) {
     EXPECT_EQ(engine->bucket_for(12), 12u);
 }
 
-// The shipped default collapses every batch onto one shape, which is what
-// keeps ORT from re-planning. Pinned here because silently regaining a second
-// bucket would cost ~6x throughput without failing any other test.
+// Each size runs in its own session, so moving between them must neither mix up
+// sessions nor read another size's rows out of the shared device buffers.
+TEST(OnnxEngineTest, SwitchingBatchSizesMatchesTheSingleSizeEngine) {
+    SKIP_WITHOUT_MODEL();
+
+    const std::unique_ptr<OnnxExecutionEngine> many = make_engine_with_buckets({1, 2, 4, 8});
+    const std::unique_ptr<OnnxExecutionEngine> single = make_engine_with_buckets({8});
+
+    for (std::size_t batch : {8u, 1u, 3u, 2u, 8u, 1u, 5u}) {
+        const std::vector<float> input = make_input(batch, static_cast<float>(batch));
+        const std::vector<float> a = many->run_inference(input, batch, kInputElems, kOutputElems);
+        const std::vector<float> b =
+            single->run_inference(input, batch, kInputElems, kOutputElems);
+        ASSERT_EQ(a.size(), batch * kOutputElems);
+        ASSERT_EQ(a.size(), b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            ASSERT_NEAR(a[i], b[i], 1e-2F) << "batch " << batch << " element " << i;
+        }
+    }
+}
+
+// The default is one size. Callers that want several ask for them, because each
+// one costs a session's worth of GPU memory.
 TEST(OnnxEngineTest, DefaultConfigurationUsesASingleShape) {
     SKIP_WITHOUT_MODEL();
 

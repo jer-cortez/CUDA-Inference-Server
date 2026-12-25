@@ -37,31 +37,28 @@ public:
         std::string model_path;
         int device_id = 0;
 
-        // Batch sizes the session is allowed to see. A batch is padded up to
-        // the next value here and the extra output rows are discarded.
+        // Batch sizes kept ready. A batch is padded up to the next value here
+        // and the extra output rows are discarded.
         //
-        // Default is a SINGLE size, and that is deliberate. An ORT
+        // Each entry gets its OWN session, and that is the point. An ORT
         // dynamic-shape session retains a plan only for the most recent shape,
-        // so any switching pays a full re-plan. Measured on an RTX A4000 with
-        // ResNet-50, feeding random batch sizes 1-8:
+        // so sharing one session between sizes pays a full re-plan on every
+        // switch. Measured on an RTX A4000 with ResNet-50, feeding one session
+        // random batch sizes 1-8:
         //
         //   shapes in use   median call   throughput
         //   4 (1,2,4,8)        76.1 ms        75 req/s
         //   2 (4,8)            77.3 ms        91 req/s
         //   1 (8)              12.2 ms       372 req/s
         //
-        // Two shapes cost as much as four, so bucketing to a small set does not
-        // help -- only collapsing to one does. Set this to the scheduler's
-        // max_batch_size; the binding layer does that automatically.
+        // Padding everything to one size avoids that but makes a lone request
+        // pay for a full batch. One session per size avoids both, at the cost
+        // of GPU memory and startup time: every entry holds its own copy of
+        // the weights and workspace.
         //
-        // The cost is real: a batch of 1 padded to 8 does 8 rows of work
-        // (12.1 ms instead of 2.3 ms). Throughput beats one-at-a-time serving
-        // once batches average above ~4.7 of 8, so this configuration is a bet
-        // that load is high enough to fill batches -- which is precisely the
-        // regime dynamic batching exists for.
-        //
-        // Must be ascending. A batch larger than the last entry runs at its own
-        // size and pays the re-plan cost.
+        // The binding layer sets this from the scheduler's max_batch_size (see
+        // standard_batch_sizes()). Must be ascending. A batch larger than the
+        // last entry runs at its own size and pays the re-plan cost.
         std::vector<std::size_t> batch_buckets{8};
 
         // Run one throwaway inference per bucket at construction. Without it
@@ -123,10 +120,8 @@ public:
     OnnxExecutionEngine& operator=(const OnnxExecutionEngine&) = delete;
 
     // `batched_input` must hold batch_size * input_elems already-normalized
-    // floats, in the model's own layout. The input shape is rebuilt from `batch_size` on
-    // every call, which is what lets one session serve the variable batch
-    // sizes the scheduler produces -- and why the model must be exported with
-    // a dynamic batch axis.
+    // floats, in the model's own layout. Serving more than one batch size needs
+    // a model exported with a dynamic batch axis.
     std::vector<float> run_inference(const std::vector<float>& batched_input,
                                       std::size_t batch_size, std::size_t input_elems,
                                       std::size_t output_elems) override;
@@ -157,6 +152,7 @@ public:
 
 private:
     void read_model_signature();
+    void create_bucket_sessions();
     void warm_buckets();
     void allocate_device_buffers();
 

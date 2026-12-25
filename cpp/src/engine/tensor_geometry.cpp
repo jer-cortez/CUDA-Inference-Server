@@ -144,4 +144,25 @@ TensorGeometry resolve_geometry(const std::vector<std::int64_t>& model_input,
     return geometry;
 }
 
+std::vector<std::size_t> standard_batch_sizes(std::size_t max_batch_size) {
+    std::vector<std::size_t> sizes;
+    for (std::size_t size = 1; size < max_batch_size; size *= 2) {
+        sizes.push_back(size);
+        if (size > max_batch_size / 2) {
+            break;  // Doubling again would pass the maximum, or wrap.
+        }
+    }
+    sizes.push_back(max_batch_size);
+    return sizes;
+}
+
+std::vector<std::size_t> fit_buckets_to_model(const std::vector<std::int64_t>& model_input,
+                                              std::vector<std::size_t> batch_buckets) {
+    if (!model_input.empty() && !batch_buckets.empty() && model_input.front() > 0 &&
+        static_cast<std::uint64_t>(model_input.front()) == batch_buckets.back()) {
+        return {batch_buckets.back()};
+    }
+    return batch_buckets;
+}
+
 }  // namespace cuda_db

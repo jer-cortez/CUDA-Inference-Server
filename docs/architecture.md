@@ -96,13 +96,15 @@ Three implementations behind one interface, chosen at construction:
 `/healthz` reports which one is live, because a stub returns plausibly-shaped
 output and is otherwise indistinguishable from the real model in a response.
 
-**Single-shape padding.** The ONNX engine pads every batch up to
-`max_batch_size` and discards the extra output rows. ONNX Runtime retains a
-compiled plan for only the most recent input shape, so a scheduler emitting a
-different size per batch triggers a re-plan almost every call — measured at a
-10x per-request penalty, enough to make batching slower than not batching. Two
-distinct shapes cost as much as four, so only collapsing to one works. The cost
-is wasted compute on padded rows; the benefit is an order of magnitude more.
+**One session per batch size.** ONNX Runtime retains a compiled plan for only
+the most recent input shape, so one session fed a different size per batch
+re-plans almost every call — measured at a 10x per-request penalty, enough to
+make batching slower than not batching. The engine therefore keeps a separate
+session for each of 1, 2, 4, … up to `max_batch_size`, pads a batch to the next
+of those sizes, and discards the extra output rows. Each session sees one shape
+and keeps its plan, and a lone request does not pay for a full batch. The cost
+is GPU memory and startup time: every session holds its own weights and
+workspace, so a large model may need a smaller `max_batch_size`.
 
 **Device-resident I/O.** The engine preallocates pinned host and device buffers
 sized for the largest bucket and binds the device tensors through
