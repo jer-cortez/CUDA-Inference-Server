@@ -8,16 +8,13 @@ import time
 import uuid
 from typing import Any
 
-from .admission import ASGIApp, _json_response
+from .admission import ASGIApp, PREDICTION_PATHS, _json_response
 
 request_logger = logging.getLogger("cuda_db.request")
 request_logger.setLevel(logging.INFO)
 
 _KNOWN_ENDPOINTS = {
-    "/predict": "/predict",
-    "/predict/": "/predict",
-    "/predict/raw": "/predict/raw",
-    "/predict/raw/": "/predict/raw",
+    **PREDICTION_PATHS,
     "/healthz": "/healthz",
     "/healthz/": "/healthz",
     "/readyz": "/readyz",

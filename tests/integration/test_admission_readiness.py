@@ -31,7 +31,7 @@ def _scope(path: str = "/predict", headers: list[tuple[bytes, bytes]] | None = N
     }
 
 
-@pytest.mark.parametrize("path", ["/predict", "/predict/", "/predict/raw", "/predict/raw/"])
+@pytest.mark.parametrize("path", ["/predict", "/predict/", "/predict/raw", "/predict/raw/", "/predict/image", "/predict/image/"])
 async def test_overload_rejects_before_reading_body(path):
     controller = AdmissionController(1)
     held = controller.try_acquire()

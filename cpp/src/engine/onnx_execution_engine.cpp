@@ -1,7 +1,6 @@
 #include "cuda_db/engine/onnx_execution_engine.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <utility>
 
@@ -65,6 +64,15 @@ auto translate_ort_errors(const char* what, Fn&& fn) -> decltype(fn()) {
     } catch (const Ort::Exception& e) {
         throw InferenceError(std::string(what) + ": " + e.what());
     }
+}
+
+// Prepends the batch dimension to a per-request shape.
+std::vector<std::int64_t> with_batch(std::size_t batch, const std::vector<std::int64_t>& row) {
+    std::vector<std::int64_t> shape;
+    shape.reserve(row.size() + 1);
+    shape.push_back(static_cast<std::int64_t>(batch));
+    shape.insert(shape.end(), row.begin(), row.end());
+    return shape;
 }
 
 }  // namespace
@@ -138,6 +146,8 @@ OnnxExecutionEngine::OnnxExecutionEngine(Options options)
         throw InferenceError("OnnxExecutionEngine: batch_buckets must be ascending");
     }
 
+    read_model_signature();
+
     if (options_.normalize_on_device) {
         // Only the bound path applies the kernel. Allowing this combination
         // would mean a silent fallback to the host path also silently skipped
@@ -154,22 +164,12 @@ OnnxExecutionEngine::OnnxExecutionEngine(Options options)
             options_.stddev.end()) {
             throw InferenceError("OnnxExecutionEngine: stddev entries must be non-zero");
         }
-        if (options_.input_elems % options_.mean.size() != 0) {
+        if (geometry_.input_shape.front() != static_cast<std::int64_t>(options_.mean.size())) {
             throw InferenceError(
-                "OnnxExecutionEngine: input_elems must divide evenly by the channel count");
+                "OnnxExecutionEngine: normalize_on_device requires a channel-first model "
+                "with one mean/stddev entry per channel");
         }
     }
-
-    translate_ort_errors("failed to query model input/output names", [&] {
-        Ort::AllocatorWithDefaultOptions allocator;
-        // Locals, not members: the std::string assignments below copy the
-        // characters, so the ORT-allocated buffers can be freed on scope exit.
-        const Ort::AllocatedStringPtr input = impl_->session.GetInputNameAllocated(0, allocator);
-        const Ort::AllocatedStringPtr output = impl_->session.GetOutputNameAllocated(0, allocator);
-        input_name_ = input.get();
-        output_name_ = output.get();
-        return 0;
-    });
 
     if (options_.use_io_binding) {
         allocate_device_buffers();
@@ -178,6 +178,54 @@ OnnxExecutionEngine::OnnxExecutionEngine(Options options)
     if (options_.warm_buckets) {
         warm_buckets();
     }
+}
+
+/**
+ * @brief Reads names, types and shapes from the model and fixes the geometry.
+ * @details This is what makes the engine model-agnostic: image size, layout and
+ * class count come from the file being served. Anything it cannot serve
+ * correctly (several inputs, non-float tensors, a batch size baked in at
+ * export) is refused here, at startup, instead of on the first request.
+ */
+void OnnxExecutionEngine::read_model_signature() {
+    translate_ort_errors("failed to read the model's inputs and outputs", [&] {
+        const std::size_t inputs = impl_->session.GetInputCount();
+        const std::size_t outputs = impl_->session.GetOutputCount();
+        if (inputs != 1 || outputs != 1) {
+            throw InferenceError("model must have exactly one input and one output, found " +
+                                 std::to_string(inputs) + " and " + std::to_string(outputs));
+        }
+
+        Ort::AllocatorWithDefaultOptions allocator;
+        // Locals, not members: the std::string assignments below copy the
+        // characters, so the ORT-allocated buffers can be freed on scope exit.
+        const Ort::AllocatedStringPtr input = impl_->session.GetInputNameAllocated(0, allocator);
+        const Ort::AllocatedStringPtr output = impl_->session.GetOutputNameAllocated(0, allocator);
+        input_name_ = input.get();
+        output_name_ = output.get();
+
+        // The TypeInfo must outlive the tensor view taken from it, so it is
+        // passed in by reference rather than created inside the lambda.
+        const auto float_shape = [](const Ort::TypeInfo& type, const std::string& name) {
+            if (type.GetONNXType() != ONNX_TYPE_TENSOR ||
+                type.GetTensorTypeAndShapeInfo().GetElementType() !=
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                throw InferenceError("model tensor '" + name + "' must be float32");
+            }
+            return type.GetTensorTypeAndShapeInfo().GetShape();
+        };
+        const Ort::TypeInfo input_type = impl_->session.GetInputTypeInfo(0);
+        const Ort::TypeInfo output_type = impl_->session.GetOutputTypeInfo(0);
+
+        geometry_ = resolve_geometry(
+            float_shape(input_type, input_name_), float_shape(output_type, output_name_),
+            {options_.input_shape, options_.input_elems, options_.output_elems},
+            options_.batch_buckets);
+        options_.input_shape = geometry_.input_shape;
+        options_.input_elems = geometry_.input_elems;
+        options_.output_elems = geometry_.output_elems;
+        return 0;
+    });
 }
 
 /**
@@ -242,7 +290,6 @@ void OnnxExecutionEngine::allocate_device_buffers() {
  * shape. Without this, the first real request at each bucket pays that cost and
  * it shows up as a latency spike in p99 rather than as startup time.
  *
- * Shapes are assumed to be 3x224x224 per row, matching the rest of this class.
  * Failures are deliberately swallowed: warmup is an optimization, and a model
  * that cannot run a given bucket will report that clearly on the first real
  * request rather than failing construction for a shape nobody may ever use.
@@ -294,11 +341,11 @@ std::size_t OnnxExecutionEngine::bucket_for(std::size_t batch_size) const {
  * The unpadded path still wraps `batched_input` without copying. The padded
  * path necessarily copies once into a zero-filled buffer.
  *
- * @param batched_input `batch_size * input_elems` already-normalized floats,
- * NCHW. See the header's input contract -- this engine does not normalize.
+ * @param batched_input `batch_size * input_elems` already-normalized floats
+ * in the model's layout. See the header's input contract -- this engine does not normalize.
  * @param batch_size Number of request rows in the batch.
- * @param input_elems Floats per input row (3 * 224 * 224 for ResNet-50).
- * @param output_elems Floats per output row (1000 ImageNet logits).
+ * @param input_elems Floats per input row (geometry().input_elems).
+ * @param output_elems Floats per output row (geometry().output_elems).
  * @return std::vector<float> `batch_size * output_elems` logits, row-major, in
  * the same row order as the input. Padded rows are not returned.
  * @throws InferenceError If the input length is inconsistent, the model
@@ -374,11 +421,10 @@ std::vector<float> OnnxExecutionEngine::run_bound(const std::vector<float>& batc
     cuda_check(cudaStreamSynchronize(impl_->stream), "cudaStreamSynchronize (pre-Run)");
 
     return translate_ort_errors("ONNX Runtime inference failed (bound)", [&] {
-        const std::array<std::int64_t, 4> input_shape{
-            static_cast<std::int64_t>(padded_batch), 3, 224, 224};
-        const std::array<std::int64_t, 2> output_shape{
-            static_cast<std::int64_t>(padded_batch),
-            static_cast<std::int64_t>(options_.output_elems)};
+        const std::vector<std::int64_t> input_shape =
+            with_batch(padded_batch, geometry_.input_shape);
+        const std::vector<std::int64_t> output_shape =
+            with_batch(padded_batch, geometry_.output_shape);
 
         Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
             impl_->cuda_memory_info, impl_->device_input.as<float>(), input_floats,
@@ -430,8 +476,8 @@ std::vector<float> OnnxExecutionEngine::run_host(const std::vector<float>& batch
     }
 
     return translate_ort_errors("ONNX Runtime inference failed", [&] {
-        const std::array<std::int64_t, 4> input_shape{
-            static_cast<std::int64_t>(padded_batch), 3, 224, 224};
+        const std::vector<std::int64_t> input_shape =
+            with_batch(padded_batch, geometry_.input_shape);
 
         // const_cast is required by the ORT C++ API, which takes a mutable
         // pointer even for inputs it only reads. The buffer is not modified.

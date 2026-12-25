@@ -109,6 +109,10 @@ def main() -> None:
             check(200, request("POST", "/predict/raw", struct.pack("<4f", 1, 2, 3, 4),
                                authorization + [("Content-Type", "application/octet-stream")]),
                   "authenticated binary inference")
+            # The stub has no manifest, so 501 proves the proxy forwards the
+            # route and the application answered it.
+            check(501, request("POST", "/predict/image", b"x", authorization), "image route")
+            check(401, request("POST", "/predict/image", b"x"), "image route without a key")
             check(401, request("POST", "/predict", payload,
                                [("Authorization", "Bearer invalid.secret")]), "invalid key")
             check(401, request("POST", "/predict", payload, authorization * 2),

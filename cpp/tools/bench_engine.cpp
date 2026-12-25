@@ -27,8 +27,6 @@
 
 namespace {
 
-constexpr std::size_t kInputElems = 3 * 224 * 224;
-constexpr std::size_t kOutputElems = 1000;
 constexpr int kWarmupIters = 10;
 constexpr int kTimedIters = 30;
 
@@ -78,6 +76,9 @@ int main(int argc, char** argv) {
 
     std::cout << "loading " << model_path << " ...\n";
     cuda_db::OnnxExecutionEngine engine{std::move(options)};
+    const std::size_t input_elems = engine.geometry().input_elems;
+    const std::size_t output_elems = engine.geometry().output_elems;
+    std::cout << "floats per request: " << input_elems << " in, " << output_elems << " out\n";
     // Reported rather than inferred from the flag: the bound path falls back
     // silently if its buffers cannot be allocated, and a benchmark that
     // mislabels which path it measured is worse than no benchmark.
@@ -91,19 +92,19 @@ int main(int argc, char** argv) {
     double baseline_per_request = 0.0;
 
     for (std::size_t batch : {1u, 2u, 4u, 8u, 16u}) {
-        std::vector<float> input(batch * kInputElems, 0.5F);
+        std::vector<float> input(batch * input_elems, 0.5F);
 
         // Warm this specific shape: ORT allocates workspace per input shape, so
         // the first call at a new batch size is not representative.
         for (int i = 0; i < kWarmupIters; ++i) {
-            engine.run_inference(input, batch, kInputElems, kOutputElems);
+            engine.run_inference(input, batch, input_elems, output_elems);
         }
 
         std::vector<double> samples;
         samples.reserve(kTimedIters);
         for (int i = 0; i < kTimedIters; ++i) {
             const auto start = std::chrono::steady_clock::now();
-            engine.run_inference(input, batch, kInputElems, kOutputElems);
+            engine.run_inference(input, batch, input_elems, output_elems);
             const auto elapsed = std::chrono::steady_clock::now() - start;
             samples.push_back(
                 std::chrono::duration<double, std::milli>(elapsed).count());
@@ -141,9 +142,9 @@ int main(int argc, char** argv) {
     // Pre-warm every shape so this measures steady-state shape switching, not
     // first-touch allocation.
     for (std::size_t batch : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
-        std::vector<float> input(batch * kInputElems, 0.5F);
+        std::vector<float> input(batch * input_elems, 0.5F);
         for (int i = 0; i < 3; ++i) {
-            engine.run_inference(input, batch, kInputElems, kOutputElems);
+            engine.run_inference(input, batch, input_elems, output_elems);
         }
     }
 
@@ -154,10 +155,10 @@ int main(int argc, char** argv) {
     double churn_requests = 0.0;
     for (int i = 0; i < 60; ++i) {
         const std::size_t batch = pick(rng);
-        std::vector<float> input(batch * kInputElems, 0.5F);
+        std::vector<float> input(batch * input_elems, 0.5F);
 
         const auto start = std::chrono::steady_clock::now();
-        engine.run_inference(input, batch, kInputElems, kOutputElems);
+        engine.run_inference(input, batch, input_elems, output_elems);
         const auto elapsed = std::chrono::steady_clock::now() - start;
 
         churn_samples.push_back(

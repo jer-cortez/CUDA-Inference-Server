@@ -1,6 +1,7 @@
 # CUDA Inference Server
 
 GPU container build, model verification, and host setup: [container runbook](docker/README.md).
+Deploying the HTTPS API to a single AWS GPU host: [AWS deployment](deploy/aws/README.md).
 
 A GPU inference server that batches concurrent requests on the fly. A C++
 scheduler collects incoming requests into a batch — closing it when either a
@@ -116,9 +117,24 @@ python models/export_resnet.py            # writes models/resnet50.onnx
 ./scripts/build.sh gpu-python             # editable install with CUDA + ONNX
 
 CUDA_DB_MODEL_PATH=models/resnet50.onnx \
+  CUDA_DB_MODEL_MANIFEST=models/resnet50.manifest.json \
   CUDA_DB_REQUIRE_GPU=true \
   python -m uvicorn cuda_db.server.app:app --port 8000
 ```
+
+Classify a JPEG or PNG (needs `pip install pillow`; resizing and color settings
+come from the manifest):
+
+```bash
+curl --data-binary @photo.jpg http://127.0.0.1:8000/predict/image
+```
+
+The response lists the top five class names with percentages, followed by the
+raw scores.
+
+Any ONNX image classifier works, not just ResNet-50: image size and class count
+are read from the model (see
+[which models can be served](docs/architecture.md#which-models-can-be-served)).
 
 `GET /healthz` reports which engine is live plus batching counters. `GET
 /readyz` returns 200 only after an inference has passed the startup probe;
@@ -148,7 +164,7 @@ For the AWS candidate comparison, authenticated benchmark runner, lifecycle
 checks and cost report, see [AWS benchmarking](docs/aws-benchmarking.md).
 
 ```bash
-./scripts/build.sh cpp                    # 17 tests, no GPU required
+./scripts/build.sh cpp                    # no GPU required
 python -m pytest tests/integration -q     # FastAPI end-to-end
 ```
 

@@ -78,30 +78,46 @@ def test_diagnostics_command_file_is_json_argv(tmp_path):
         smoke.load_diagnostics_command(path)
 
 
-def model_fixture(tmp_path: Path) -> tuple[Path, np.ndarray]:
-    model = tmp_path / "resnet50.onnx"
+def model_fixture(
+    tmp_path: Path, name: str = "resnet50", row: tuple[int, ...] = (3, 224, 224), classes: int = 1000
+) -> tuple[Path, np.ndarray]:
+    model = tmp_path / f"{name}.onnx"
     model.write_bytes(b"model")
     model_sha = hashlib.sha256(model.read_bytes()).hexdigest()
-    inputs = np.arange(8 * 3 * 224 * 224, dtype=np.float32).reshape(8, 3, 224, 224)
-    outputs = np.zeros((8, 1000), dtype=np.float32)
+    inputs = np.arange(8 * np.prod(row), dtype=np.float32).reshape(8, *row)
+    outputs = np.zeros((8, classes), dtype=np.float32)
     for index in range(8):
         outputs[index, index] = 1.0
-    reference = tmp_path / "resnet50.reference.npz"
+    reference = tmp_path / f"{name}.reference.npz"
     np.savez(reference, input=inputs, output=outputs)
     manifest = {
         "schema_version": 1,
         "model_version": "test-v1",
-        "file": "resnet50.onnx",
+        "file": f"{name}.onnx",
         "sha256": model_sha,
-        "input": {"name": "input", "dtype": "float32", "shape": ["batch", 3, 224, 224]},
-        "output": {"name": "output", "dtype": "float32", "shape": ["batch", 1000]},
+        "input": {"name": "input", "dtype": "float32", "shape": ["batch", *row]},
+        "output": {"name": "output", "dtype": "float32", "shape": ["batch", classes]},
         "reference": {
             "file": reference.name,
             "sha256": hashlib.sha256(reference.read_bytes()).hexdigest(),
         },
     }
-    (tmp_path / "resnet50.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / f"{name}.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return tmp_path, outputs
+
+
+def test_smoke_reference_follows_the_manifest(tmp_path):
+    models, outputs = model_fixture(tmp_path, "flowers", (1, 6, 5), 9)
+    _, inputs, expected = smoke.validate_reference(models, "flowers")
+    assert inputs.shape == (8, 1, 6, 5)
+    np.testing.assert_array_equal(expected, outputs)
+
+    path = models / "flowers.manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["output"]["shape"] = ["batch", 10]
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="reference output has shape"):
+        smoke.validate_reference(models, "flowers")
 
 
 def test_smoke_requires_serving_model_identity_and_stable_process(tmp_path, monkeypatch):

@@ -7,13 +7,20 @@ CPU-only run (which uses the stub engine) stays green. Export one with
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import os
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from cuda_db import InferenceError
 from cuda_db.config import RuntimeSettings
+
+from .images import encode, plain
+from .tiny_onnx import UINT8, classifier, expected_output
 
 MODEL_PATH = os.environ.get("CUDA_DB_MODEL_PATH", "")
 RESNET_INPUT_ELEMS = 3 * 224 * 224
@@ -67,8 +74,6 @@ async def test_healthz_reports_onnx_engine(client_for, model_settings):
 async def test_concurrent_requests_batch_and_stay_correct(client_for, model_settings):
     """Concurrent requests must coalesce into batches without corrupting any
     individual result -- the property that makes dynamic batching safe."""
-    import asyncio
-
     async with client_for(model_settings) as client:
         payloads = [_synthetic_input(seed) for seed in range(4)]
         responses = await asyncio.gather(
@@ -94,8 +99,6 @@ async def test_concurrent_requests_batch_and_stay_correct(client_for, model_sett
 async def test_each_request_matches_its_own_solo_run(client_for, model_settings):
     """Batching must not change a result. Runs one input alone, then alongside
     others, and requires the same logits both times."""
-    import asyncio
-
     payload = _synthetic_input(99)
 
     async with client_for(model_settings) as client:
@@ -122,3 +125,90 @@ async def test_each_request_matches_its_own_solo_run(client_for, model_settings)
     # unrelated logits, which the argmax check above already catches.
     max_diff = float(np.max(np.abs(np.array(batched) - np.array(solo))))
     assert max_diff < 1e-2, f"largest logit drift {max_diff} exceeds float-noise bound"
+
+
+@pytest.mark.parametrize(
+    "channels,height,width,classes", [(3, 32, 48, 7), (1, 28, 28, 10), (3, 384, 384, 2)]
+)
+async def test_serves_any_image_size_and_class_count(
+    client_for, tmp_path, channels, height, width, classes
+):
+    """No geometry is configured: it must all come from the model. The answer is
+    checked against NumPy, so a transposed or misread shape cannot pass."""
+    model = tmp_path / "tiny.onnx"
+    model.write_bytes(classifier(channels, height, width, classes))
+    rng = np.random.default_rng(3)
+    images = rng.standard_normal((3, channels, height, width), dtype=np.float32)
+
+    async with client_for(RuntimeSettings(max_wait_ms=20, model_path=str(model))) as client:
+        config = (await client.get("/healthz")).json()["effective_config"]
+        assert config["input_shape"] == [channels, height, width]
+        assert config["output_elems"] == classes
+
+        responses = await asyncio.gather(
+            *(client.post("/predict/raw", content=image.tobytes()) for image in images)
+        )
+        for image, response in zip(images, responses):
+            assert response.status_code == 200
+            np.testing.assert_allclose(
+                response.json()["output"], expected_output(image, classes), atol=1e-3
+            )
+
+
+async def test_dynamic_image_size_uses_configured_shape(client_for, tmp_path):
+    model = tmp_path / "dynamic.onnx"
+    model.write_bytes(classifier(3, "height", "width", 4))
+    image = np.random.default_rng(5).standard_normal((3, 20, 30), dtype=np.float32)
+    settings = RuntimeSettings(model_path=str(model), input_shape=(3, 20, 30))
+    async with client_for(settings) as client:
+        response = await client.post("/predict/raw", content=image.tobytes())
+    np.testing.assert_allclose(
+        response.json()["output"], expected_output(image, 4), atol=1e-3
+    )
+
+
+async def test_fixed_batch_model_works_at_exactly_that_batch(client_for, tmp_path):
+    model = tmp_path / "fixed.onnx"
+    model.write_bytes(classifier(3, 8, 8, 4, batch=1))
+    async with client_for(RuntimeSettings(model_path=str(model), max_batch_size=1)) as client:
+        response = await client.post("/predict/raw", content=bytes(3 * 8 * 8 * 4))
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "model_bytes,options,message",
+    [
+        (classifier(3, "h", "w", 4), {}, "set input_shape"),
+        (classifier(3, 8, 8, 4), {"input_shape": (8, 8, 3)}, "does not match"),
+        (classifier(3, 8, 8, 4), {"output_elems": 5}, "does not match"),
+        (classifier(3, 8, 8, 4, batch=1), {}, "fixed batch size"),
+        (classifier(3, 8, 8, 4, input_dtype=UINT8), {}, "float32"),
+    ],
+)
+async def test_unservable_model_fails_at_startup(
+    client_for, tmp_path, model_bytes, options, message
+):
+    model = tmp_path / "bad.onnx"
+    model.write_bytes(model_bytes)
+    with pytest.raises(InferenceError, match=message):
+        async with client_for(RuntimeSettings(model_path=str(model), **options)):
+            pass
+
+
+async def test_uploaded_image_matches_the_same_pixels_as_a_tensor(client_for, tmp_path):
+    pytest.importorskip("PIL")
+    model = tmp_path / "tiny.onnx"
+    model.write_bytes(classifier(3, 6, 5, 4))
+    manifest = tmp_path / "tiny.manifest.json"
+    manifest.write_text(json.dumps({
+        "sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+        "preprocessing": plain([6, 5], scale="RGB / 255"),
+    }))
+    pixels = np.random.default_rng(2).integers(0, 256, (6, 5, 3))
+    settings = RuntimeSettings(model_path=str(model), model_manifest=str(manifest))
+    async with client_for(settings) as client:
+        response = await client.post("/predict/image", content=encode(pixels))
+    image = pixels.transpose(2, 0, 1).astype(np.float32) / 255
+    np.testing.assert_allclose(
+        response.json()["output"], expected_output(image, 4), atol=1e-3
+    )

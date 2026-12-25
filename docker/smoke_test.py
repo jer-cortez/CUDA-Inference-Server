@@ -111,8 +111,10 @@ def command_diagnostics(command: list[str], endpoint: str) -> dict[str, Any]:
     return value
 
 
-def validate_reference(models: Path) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
-    manifest = verify(models / "resnet50.onnx", models / "resnet50.manifest.json")
+def validate_reference(
+    models: Path, model_name: str = "resnet50"
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    manifest = verify(models / f"{model_name}.onnx", models / f"{model_name}.manifest.json")
     reference = manifest.get("reference")
     if not isinstance(reference, dict) or not isinstance(reference.get("file"), str):
         raise ValueError("manifest reference must contain a filename")
@@ -126,10 +128,12 @@ def validate_reference(models: Path) -> tuple[dict[str, Any], np.ndarray, np.nda
     with np.load(reference_path, allow_pickle=False) as tensors:
         inputs = tensors["input"].astype("<f4")
         expected = tensors["output"]
-    if inputs.shape != (8, 3, 224, 224):
-        raise ValueError("reference must contain eight NCHW inputs")
-    if expected.shape != (8, 1000):
-        raise ValueError("reference must contain eight 1000-class outputs")
+    for field, tensor in (("input", inputs), ("output", expected)):
+        shape = (8, *manifest[field]["shape"][1:])
+        if tensor.shape != shape:
+            raise ValueError(f"reference {field} has shape {tensor.shape}, expected {shape}")
+    # The API returns one flat list per request whatever the model's output rank.
+    expected = expected.reshape(8, -1)
     if len({row.tobytes() for row in inputs}) != 8:
         raise ValueError("reference inputs must be distinct")
     if not np.isfinite(inputs).all() or not np.isfinite(expected).all():
@@ -144,8 +148,9 @@ def run_smoke(
     *,
     token: str | None,
     context: ssl.SSLContext,
+    model_name: str = "resnet50",
 ) -> dict[str, Any]:
-    manifest, inputs, expected = validate_reference(models)
+    manifest, inputs, expected = validate_reference(models, model_name)
     ready = diagnostics("/readyz")
     if ready.get("status") != "ready":
         raise ValueError(f"unexpected readiness response: {ready!r}")
@@ -170,8 +175,10 @@ def run_smoke(
         if type(result.get("request_id")) is not int:
             raise ValueError("prediction response has no integer request_id")
         actual = np.asarray(result.get("output"))
-        if actual.shape != (1000,):
-            raise ValueError(f"prediction output has shape {actual.shape}, expected (1000,)")
+        if actual.shape != expected[index].shape:
+            raise ValueError(
+                f"prediction output has shape {actual.shape}, expected {expected[index].shape}"
+            )
         if not np.isfinite(actual).all():
             raise ValueError("prediction output contains non-finite values")
         if np.argmax(actual) != np.argmax(expected[index]):
@@ -204,6 +211,7 @@ def run_smoke(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--models", type=Path, default=Path("models"))
+    parser.add_argument("--model-name", default="resnet50", help="model file name without .onnx")
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="public inference base URL")
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument("--diagnostics-url", help="private diagnostics base URL; local default is --url")
@@ -233,6 +241,7 @@ def main() -> None:
         diagnostics,
         token=load_token(args.token_file),
         context=context,
+        model_name=args.model_name,
     )
     print("PASS: ONNX readiness and nine reference inferences")
     print(json.dumps(result, sort_keys=True))

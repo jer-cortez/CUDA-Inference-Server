@@ -54,9 +54,9 @@ ENV PATH=/opt/venv/bin:$PATH \
     CUDA_DB_MAX_INFLIGHT_REQUESTS=16 CUDA_DB_MAX_REQUEST_BYTES=4194304 \
     CUDA_DB_REQUEST_TIMEOUT_MS=30000 NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels \
-    python -m pip install --no-cache-dir --no-index --find-links=/wheels cuda-db==0.1.0 \
+    python -m pip install --no-cache-dir --no-index --find-links=/wheels 'cuda-db[images]==0.1.0' \
     && python -m pip check \
-    && python -c 'import cuda_db._native'
+    && python -c 'import cuda_db._native, PIL.Image'
 COPY docker/entrypoint.sh docker/verify_model.py docker/healthcheck.py docker/check_linkage.py docker/requirements-runtime.txt docker/uvicorn-logging.json /opt/cuda-db/
 RUN python /opt/cuda-db/check_linkage.py && chmod 755 /opt/cuda-db/entrypoint.sh
 WORKDIR /opt/cuda-db

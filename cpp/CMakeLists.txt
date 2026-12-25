@@ -6,6 +6,7 @@ add_library(cuda_db_core STATIC
     src/scheduler/request_queue.cpp
     src/scheduler/scheduler.cpp
     src/engine/execution_engine.cpp
+    src/engine/tensor_geometry.cpp
 )
 
 target_include_directories(cuda_db_core PUBLIC

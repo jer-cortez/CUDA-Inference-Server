@@ -66,12 +66,19 @@ Treat the ONNX file and manifest as a versioned pair. Store trusted manifests
 with release artifacts; a checksum detects mismatch, not malicious replacement
 of both files. Keep the reference alongside them for verification.
 
-The API accepts an already preprocessed tensor. It does not decode images or
-apply the manifest's image transforms. The manifest records torchvision's
-recommended IMAGENET1K_V2 resize-short-edge-to-232 then center-crop-to-224
-transforms. The existing optional `image_utils.preprocess` helper instead
-resizes directly to 224 × 224, which can produce different image predictions;
-this milestone does not change that helper. Both apply ImageNet normalization.
+To serve a different classifier, place `NAME.onnx` and a `NAME.manifest.json`
+with the same fields in the model directory and set `CUDA_DB_MODEL_NAME=NAME`.
+The manifest's input and output shapes must be `"batch"` followed by fixed
+sizes. Set `CUDA_DB_INPUT_SHAPE` if the model itself has a dynamic image size,
+and raise `CUDA_DB_MAX_REQUEST_BYTES` if one image is over 4 MiB. The smoke test
+takes `--model-name NAME` and needs a matching `NAME.reference.npz`. The AWS
+deployment scripts still ship only `resnet50`.
+
+`/predict` and `/predict/raw` accept an already preprocessed tensor.
+`/predict/image` accepts a JPEG or PNG and applies the manifest's
+`preprocessing` settings, documented in the
+[architecture guide](../docs/architecture.md#image-uploads); for ResNet-50 these
+are torchvision's recommended IMAGENET1K_V2 transforms.
 The synthetic reference is already model input and should be sent directly.
 
 ## Build and run

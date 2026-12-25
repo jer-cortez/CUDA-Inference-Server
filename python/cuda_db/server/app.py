@@ -10,9 +10,12 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from concurrent.futures import Future
 from contextlib import suppress
+from dataclasses import replace
 
 import asyncio
+import json
 import logging
+import math
 import uuid
 import hashlib
 from pathlib import Path
@@ -25,10 +28,12 @@ from fastapi.responses import JSONResponse
 
 from .._native import InferenceError, InferenceRuntime, RuntimeConfig
 from ..config import RuntimeSettings
+from ..labels import ClassLabels
+from ..preprocessing.image_utils import ImagePreprocessor
 from .admission import AdmissionController, PredictionAdmissionMiddleware
 from .executor import make_executor
 from .observability import RequestLoggingMiddleware, log_message
-from .routes import router
+from .routes import RAW_ITEMSIZE, router
 from .security import ApiKeyAuthenticator, AuthenticationMiddleware
 
 logger = logging.getLogger("cuda_db.server")
@@ -44,6 +49,8 @@ def create_app(settings: RuntimeSettings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.process_id = uuid.uuid4().hex
         app.state.model_sha256 = None
+        app.state.image_preprocessor = None
+        app.state.class_labels = None
         app.state.ready = False
         app.state.readiness_detail = "starting"
         runtime = None
@@ -83,9 +90,11 @@ def create_app(settings: RuntimeSettings | None = None) -> FastAPI:
                 RuntimeConfig(
                     max_batch_size=settings.max_batch_size,
                     max_wait_ms=settings.max_wait_ms,
-                    input_elems=settings.input_elems,
-                    output_elems=settings.output_elems,
+                    # 0 / empty asks the engine to read it from the model.
+                    input_elems=settings.input_elems or 0,
+                    output_elems=settings.output_elems or 0,
                     model_path=settings.model_path,
+                    input_shape=list(settings.input_shape or ()),
                 )
             )
             app.state.runtime = runtime
@@ -94,20 +103,45 @@ def create_app(settings: RuntimeSettings | None = None) -> FastAPI:
             if settings.require_gpu and stats.get("engine") != "onnx":
                 raise RuntimeError("require_gpu=true but the ONNX CUDA engine is not active")
 
+            resolved = settings
+            if settings.model_path:
+                # Request validation must use what is actually served.
+                resolved = replace(
+                    settings,
+                    input_elems=runtime.input_elems,
+                    output_elems=runtime.output_elems,
+                    input_shape=tuple(runtime.input_shape),
+                )
+                app.state.settings = resolved
+            raw_bytes = resolved.input_elems * RAW_ITEMSIZE
+            if raw_bytes > settings.max_request_bytes:
+                raise RuntimeError(
+                    f"one model input is {raw_bytes} bytes but max_request_bytes is "
+                    f"{settings.max_request_bytes}, so every request would be rejected"
+                )
+            manifest = _load_manifest(resolved, app.state.model_sha256)
+            app.state.image_preprocessor = _load_image_preprocessor(resolved, manifest)
+            if "classification" in manifest:
+                app.state.class_labels = ClassLabels.from_manifest(
+                    manifest["classification"], resolved.output_elems
+                )
+
             startup_probe = executor.submit(
-                runtime.predict, np.zeros(settings.input_elems, dtype=np.float32)
+                runtime.predict, np.zeros(resolved.input_elems, dtype=np.float32)
             )
             wrapped_probe = asyncio.wrap_future(startup_probe)
             wrapped_probe.add_done_callback(_consume_future_exception)
             _, output = await asyncio.shield(wrapped_probe)
             output_array = np.asarray(output)
-            if output_array.size != settings.output_elems:
+            if output_array.size != resolved.output_elems:
                 raise RuntimeError(
                     "startup probe returned "
-                    f"{output_array.size} outputs; expected {settings.output_elems}"
+                    f"{output_array.size} outputs; expected {resolved.output_elems}"
                 )
             if not np.isfinite(output_array).all():
                 raise RuntimeError("startup probe returned non-finite output")
+            if app.state.class_labels is not None:
+                app.state.class_labels.check_probe(output_array)
             runtime.reset_stats()
             app.state.ready = True
             app.state.readiness_detail = "ready"
@@ -177,6 +211,45 @@ def create_app(settings: RuntimeSettings | None = None) -> FastAPI:
         return JSONResponse(status_code=422, content={"detail": "invalid request"})
 
     return app
+
+
+def _load_manifest(settings: RuntimeSettings, model_sha256: str | None) -> dict:
+    """Read the model's manifest, or an empty one if none is configured.
+
+    Checked against the model being served, since settings that belong to a
+    different model would produce plausible but wrong predictions.
+    """
+    if not settings.model_manifest:
+        return {}
+    manifest = json.loads(Path(settings.model_manifest).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("model manifest must be a JSON object")
+    if model_sha256 is not None and manifest.get("sha256") != model_sha256:
+        raise ValueError("model manifest describes a different model file")
+    return manifest
+
+
+def _load_image_preprocessor(
+    settings: RuntimeSettings, manifest: dict
+) -> ImagePreprocessor | None:
+    """Build the manifest's image settings, or None if it has none."""
+    if "preprocessing" not in manifest:
+        return None
+    preprocessor = ImagePreprocessor.from_manifest(
+        manifest["preprocessing"], max_pixels=settings.max_image_pixels
+    )
+    produced = preprocessor.input_shape
+    if settings.input_shape is not None and produced != settings.input_shape:
+        raise ValueError(
+            f"manifest preprocessing produces {produced} but the model expects "
+            f"{settings.input_shape}"
+        )
+    if math.prod(produced) != settings.input_elems:
+        raise ValueError(
+            f"manifest preprocessing produces {produced} but the model expects "
+            f"{settings.input_elems} values"
+        )
+    return preprocessor
 
 
 def _consume_future_exception(future: asyncio.Future) -> None:

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "cuda_db/engine/execution_engine.hpp"
+#include "cuda_db/engine/tensor_geometry.hpp"
 
 namespace cuda_db {
 
@@ -16,8 +17,8 @@ namespace cuda_db {
 // no model).
 //
 // INPUT CONTRACT -- read before wiring anything upstream. This engine expects
-// input that is ALREADY normalized (ImageNet per-channel mean/stddev), because
-// that is what ResNet-50's weights were trained against. Normalization
+// input that is ALREADY normalized the way the model was trained (for ResNet-50,
+// ImageNet per-channel mean/stddev). Normalization
 // currently happens on the CPU in python/cuda_db/preprocessing/image_utils.py.
 // The normalize CUDA kernel (kernels/normalize.cuh) deliberately does NOT run
 // in this path -- applying it here as well would double-normalize and produce
@@ -68,11 +69,15 @@ public:
         // lands in p99 rather than in startup where it belongs.
         bool warm_buckets = true;
 
-        // Tensor geometry, needed at construction rather than per call so the
-        // device and pinned buffers can be allocated once. run_inference()
-        // rejects arguments that disagree with these.
-        std::size_t input_elems = 3 * 224 * 224;
-        std::size_t output_elems = 1000;
+        // Tensor geometry. Left empty/zero it is read from the model, which is
+        // the normal case. A value that is set must agree with the model or
+        // construction fails; input_shape (without the batch dimension) is
+        // required only when the model leaves its image size dynamic.
+        // Fixed at construction so the device and pinned buffers can be
+        // allocated once: run_inference() rejects arguments that disagree.
+        std::vector<std::int64_t> input_shape;
+        std::size_t input_elems = 0;
+        std::size_t output_elems = 0;
 
         // Bind pre-allocated device buffers via Ort::IoBinding instead of
         // handing ORT a host pointer and letting it allocate and copy per call.
@@ -100,6 +105,7 @@ public:
         // reason to enable it is to take per-request CPU work off the Python
         // layer when serving real images -- and that layer is the current
         // throughput ceiling.
+        // Requires a channel-first model: the kernel assumes NCHW.
         bool normalize_on_device = false;
         std::vector<float> mean{0.485F, 0.456F, 0.406F};
         std::vector<float> stddev{0.229F, 0.224F, 0.225F};
@@ -117,7 +123,7 @@ public:
     OnnxExecutionEngine& operator=(const OnnxExecutionEngine&) = delete;
 
     // `batched_input` must hold batch_size * input_elems already-normalized
-    // floats, laid out NCHW. The input shape is rebuilt from `batch_size` on
+    // floats, in the model's own layout. The input shape is rebuilt from `batch_size` on
     // every call, which is what lets one session serve the variable batch
     // sizes the scheduler produces -- and why the model must be exported with
     // a dynamic batch axis.
@@ -133,6 +139,9 @@ public:
     // no CUDAExecutionProvider here guarantees CPU-only.
     const std::vector<std::string>& providers() const noexcept { return providers_; }
 
+    // Shapes actually being served, resolved from the model at construction.
+    const TensorGeometry& geometry() const noexcept { return geometry_; }
+
     const std::string& input_name() const noexcept { return input_name_; }
     const std::string& output_name() const noexcept { return output_name_; }
 
@@ -147,6 +156,7 @@ public:
     bool io_binding_active() const noexcept { return io_binding_active_; }
 
 private:
+    void read_model_signature();
     void warm_buckets();
     void allocate_device_buffers();
 
@@ -165,6 +175,7 @@ private:
     Options options_;
     std::unique_ptr<Impl> impl_;
     std::vector<std::string> providers_;
+    TensorGeometry geometry_;
     std::string input_name_;
     std::string output_name_;
     bool io_binding_active_ = false;

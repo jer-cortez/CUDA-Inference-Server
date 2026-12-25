@@ -39,14 +39,14 @@
 
 	@inference {
 		method POST
-		path /predict /predict/raw
+		path /predict /predict/raw /predict/image
 	}
 
 	handle @inference {
 		# This streaming limit does not pre-buffer the body. Authentication in the
 		# application still runs before its ASGI receive callable reads any bytes.
 		request_body {
-			max_size 4MiB
+			max_size {$CUDA_DB_MAX_REQUEST_BYTES:4194304}
 		}
 
 		reverse_proxy inference:8000 {

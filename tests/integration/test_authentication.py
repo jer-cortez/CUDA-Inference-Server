@@ -16,7 +16,11 @@ from cuda_db.security.keys import (
     main as keys_main,
     revoke_key,
 )
-from cuda_db.server.admission import AdmissionController, PredictionAdmissionMiddleware
+from cuda_db.server.admission import (
+    PREDICTION_PATHS,
+    AdmissionController,
+    PredictionAdmissionMiddleware,
+)
 from cuda_db.server.security import ApiKeyAuthenticator, AuthenticationMiddleware
 
 from .conftest import TEST_INPUT_ELEMS, TEST_OUTPUT_ELEMS
@@ -173,6 +177,17 @@ async def test_missing_and_malformed_credentials_are_generic(
     assert response.json() == {"detail": "authentication required"}
     assert response.headers["www-authenticate"] == "Bearer"
     uuid.UUID(response.headers["x-request-id"])
+
+
+@pytest.mark.parametrize("path", sorted(PREDICTION_PATHS))
+async def test_every_prediction_path_requires_a_key(client_for, tmp_path, path):
+    store = tmp_path / "keys.json"
+    token = generate_key("pilot", store)
+    async with client_for(_settings(store)) as client:
+        assert (await client.post(path, content=b"x")).status_code == 401
+        # Any other answer shows the key was accepted and the route reached.
+        accepted = await client.post(path, content=b"x", headers=_authorization(token))
+        assert accepted.status_code != 401
 
 
 async def test_duplicate_authorization_headers_are_rejected(client_for, tmp_path):

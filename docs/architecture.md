@@ -9,7 +9,8 @@ is. Measurements behind the performance claims are in [benchmarks.md](benchmarks
    request slots before reading the body. It enforces the streamed byte limit
    and one deadline across upload, parsing, executor queueing, and inference.
 2. **FastAPI** parses `POST /predict` (JSON) or `POST /predict/raw` (binary
-   float32) and validates tensor length and finite values.
+   float32) and validates tensor length and finite values. `POST /predict/image`
+   takes a JPEG or PNG, which is decoded on the executor thread in step 3.
 3. The handler submits the array to a dedicated **thread-pool executor** and
    awaits its wrapped future. This is the load-bearing step: the native call blocks, and
    running it on the event loop would serialize every request and prevent any
@@ -114,8 +115,8 @@ This measured ~6% faster at the engine and produced no end-to-end throughput
 change, because by then the engine was not the constraint. See
 [benchmarks.md](benchmarks.md#device-resident-io-a-real-engine-gain-that-bought-no-throughput).
 
-**Normalization boundary.** ResNet-50 expects ImageNet-normalized input. That
-happens once, on the CPU, in `python/cuda_db/preprocessing/image_utils.py`. The
+**Normalization boundary.** Models expect input normalized as in training. For
+uploaded images that happens once, on the CPU, in `python/cuda_db/preprocessing/image_utils.py`. The
 `normalize` CUDA kernel deliberately does **not** run in the ONNX path —
 applying both would double-normalize and produce confident nonsense that still
 looks shape-correct. The kernel belongs to the device-resident path, where input
@@ -152,6 +153,10 @@ dedicated executor and adapts its future into an asyncio future explicitly.
 | env var | default | effect |
 |---|---|---|
 | `CUDA_DB_MODEL_PATH` | `""` | empty selects the stub engine |
+| `CUDA_DB_INPUT_SHAPE` | from the model | per-image shape such as `3,384,384`; needed only when the model's image size is dynamic |
+| `CUDA_DB_INPUT_ELEMS`, `CUDA_DB_OUTPUT_ELEMS` | from the model | optional cross-checks; startup fails if they disagree with the model. The stub engine uses 150528 and 1000 |
+| `CUDA_DB_MODEL_MANIFEST` | `""` | manifest whose `preprocessing` section enables `/predict/image` |
+| `CUDA_DB_MAX_IMAGE_PIXELS` | 25000000 | largest image decoded, checked from the header first |
 | `CUDA_DB_MAX_BATCH_SIZE` | 8 | batch cap, and the padded shape the engine uses |
 | `CUDA_DB_MAX_WAIT_MS` | 5 | batching window, timed from first arrival |
 | `CUDA_DB_EXECUTOR_WORKERS` | 8 | native calls allowed to reach/block in the scheduler concurrently; excess admitted work waits in the bounded executor queue |
@@ -159,6 +164,55 @@ dedicated executor and adapts its future into an asyncio future explicitly.
 | `CUDA_DB_MAX_REQUEST_BYTES` | 4194304 | streamed request-body cap, with or without `Content-Length` |
 | `CUDA_DB_REQUEST_TIMEOUT_MS` | 30000 | deadline across upload, validation, queueing, and inference |
 | `CUDA_DB_REQUIRE_GPU` | false | require a non-empty model path and CUDA-backed ONNX engine |
+
+### Which models can be served
+
+Any ONNX image classifier with one float32 input and one float32 output. Image
+size, layout, and class count are read from the model at startup, and `/healthz`
+reports the resolved values. Export with a dynamic batch dimension; a fixed one
+works only when it equals `CUDA_DB_MAX_BATCH_SIZE`. Tensors sent to `/predict`
+and `/predict/raw` must already be normalized the way that model expects.
+
+One input is `4 x channels x height x width` bytes on `/predict/raw`, and
+several times more as JSON on `/predict`. Startup fails if the raw size exceeds
+`CUDA_DB_MAX_REQUEST_BYTES`; the default 4 MiB fits RGB images up to about
+590 x 590.
+
+### Image uploads
+
+`POST /predict/image` takes the bytes of a JPEG or PNG file as the request body
+(not a form upload) and prepares it using the `preprocessing` section of the
+model's manifest:
+
+| setting | value |
+|---|---|
+| `resize_shorter_edge`, `center_crop` | scale keeping proportions, then crop the center. `center_crop` is a size or `[height, width]` |
+| `resize` | alternative to the two above: stretch to a size or `[height, width]` |
+| `scale` | channel order and range: `RGB / 255`, `BGR / 255` or `GRAY / 255`; without `/ 255` values stay 0-255 |
+| `mean`, `std` | one number per channel, applied after `scale` |
+| `layout` | `NCHW` or `NHWC` |
+| `interpolation` | optional: `bilinear` (default), `nearest`, `bicubic`, `lanczos` |
+
+Startup fails if a setting is missing or unknown, if the result does not match
+the model's input shape, or if the manifest belongs to a different model file.
+Without a `preprocessing` section the endpoint returns 501. Phone photos are
+rotated upright first and transparency is dropped. Files that are not JPEG or
+PNG get 415, damaged ones 400, and oversized ones 413.
+
+### Class names
+
+With a `classification` section in the manifest, every prediction endpoint also
+returns `predictions`: the five most likely classes, best first, with a `label`,
+a `percent`, and the `class_index` into `output`. Without one, the field is
+omitted and `output` is returned as before.
+
+| setting | value |
+|---|---|
+| `labels` | one name per model output, in output order |
+| `activation` | how scores become probabilities: `softmax` when exactly one class applies, `sigmoid` when each class is independent, `none` when the model already returns probabilities |
+
+Percentages are the model's own confidence, which is not the same as its
+accuracy: a picture of something it was never trained on still gets an answer.
 
 `max_wait_ms` is the main tuning knob in principle, but measurement showed
 widening it past the default does not help here: it fills batches from 7.0 to

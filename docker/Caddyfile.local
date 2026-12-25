@@ -28,7 +28,7 @@
 localhost {
 	@inference {
 		method POST
-		path /predict /predict/raw
+		path /predict /predict/raw /predict/image
 	}
 
 	handle @inference {

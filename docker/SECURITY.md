@@ -13,14 +13,17 @@ before treating it as production-ready.
 
 ## Security boundary
 
-- Caddy accepts exactly `POST /predict` and `POST /predict/raw`. Every other
-  method or path, including `/healthz`, `/readyz`, `/docs`, `/redoc`, and
+- Caddy accepts exactly `POST /predict`, `POST /predict/raw` and
+  `POST /predict/image`. Every other method or path, including `/healthz`, `/readyz`, `/docs`, `/redoc`, and
   `/openapi.json`, receives a generic 404 without reaching the application.
 - The inference container has no host port and is attached only to an internal
   Docker bridge. Caddy joins that bridge and a separate edge bridge.
-- Both prediction routes require `Authorization: Bearer <id.secret>`. The key
+- All prediction routes require `Authorization: Bearer <id.secret>`. The key
   store contains only SHA-256 digests. Authentication runs before the
   application reads the request body.
+- Uploaded images are untrusted input to a C library (Pillow). Only its JPEG and
+  PNG decoders are enabled, and the pixel count is checked from the header
+  before decoding. Keep the pinned Pillow version current with security fixes.
 - Caddy limits bodies to 4 MiB without pre-buffering them, allows at most 30
   seconds to read an upload, caps request headers at 16 KiB, and waits up to 35
   seconds for application response headers. The application independently

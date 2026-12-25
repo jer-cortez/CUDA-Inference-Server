@@ -33,6 +33,14 @@ def test_accepts_matching_artifact(artifact):
     assert verify_module.verify(model, path) == manifest
 
 
+def test_accepts_other_image_sizes_and_class_counts(artifact):
+    model, path, manifest = artifact
+    manifest["input"] = {"name": "pixels", "dtype": "float32", "shape": ["batch", 1, 384, 512]}
+    manifest["output"] = {"name": "scores", "dtype": "float32", "shape": ["batch", 7]}
+    path.write_text(json.dumps(manifest))
+    assert verify_module.verify(model, path) == manifest
+
+
 def test_rejects_modified_model(artifact):
     model, path, _ = artifact
     model.write_bytes(b"changed")
@@ -40,7 +48,13 @@ def test_rejects_modified_model(artifact):
         verify_module.verify(model, path)
 
 
-@pytest.mark.parametrize("field,value", [("sha256", "bad"), ("file", "other.onnx"), ("schema_version", 2), ("model_version", ""), ("input", {"shape": [1, 3, 224, 224]}), ("output", {})])
+@pytest.mark.parametrize("field,value", [("sha256", "bad"), ("file", "other.onnx"), ("schema_version", 2), ("model_version", ""), ("input", {"shape": [1, 3, 224, 224]}), ("output", {}),
+    ("input", {"name": "x", "dtype": "uint8", "shape": ["batch", 3, 8, 8]}),
+    ("input", {"name": "", "dtype": "float32", "shape": ["batch", 3, 8, 8]}),
+    ("input", {"name": "x", "dtype": "float32", "shape": ["batch", 3, "height", 8]}),
+    ("input", {"name": "x", "dtype": "float32", "shape": ["batch"]}),
+    ("output", {"name": "y", "dtype": "float32", "shape": ["batch", 0]}),
+    ("output", {"name": "y", "dtype": "float32", "shape": ["batch", True]})])
 def test_rejects_invalid_manifest(artifact, field, value):
     model, path, manifest = artifact
     manifest[field] = value

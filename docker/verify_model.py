@@ -1,4 +1,4 @@
-"""Validate a mounted ResNet artifact without importing CUDA or ONNX."""
+"""Validate a mounted model artifact without importing CUDA or ONNX."""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +16,27 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def check_tensor(manifest: dict, field: str) -> None:
+    """Require a named float32 tensor with a dynamic batch and fixed row shape."""
+    tensor = manifest.get(field)
+    if not isinstance(tensor, dict):
+        raise ValueError(f"manifest {field} must be an object")
+    if not isinstance(tensor.get("name"), str) or not tensor["name"]:
+        raise ValueError(f"manifest {field} requires a tensor name")
+    if tensor.get("dtype") != "float32":
+        raise ValueError(f"manifest {field} dtype must be float32")
+    shape = tensor.get("shape")
+    if (
+        not isinstance(shape, list)
+        or len(shape) < 2
+        or shape[0] != "batch"
+        or not all(type(size) is int and size > 0 for size in shape[1:])
+    ):
+        raise ValueError(
+            f'manifest {field} shape must be ["batch", ...] followed by positive sizes'
+        )
+
+
 def verify(model_path: Path, manifest_path: Path) -> dict:
     manifest = json.loads(manifest_path.read_text())
     if not isinstance(manifest, dict):
@@ -28,10 +49,8 @@ def verify(model_path: Path, manifest_path: Path) -> dict:
         raise ValueError("manifest filename does not match model path")
     if not re.fullmatch(r"[0-9a-f]{64}", manifest.get("sha256", "")):
         raise ValueError("manifest requires a lowercase SHA-256 digest")
-    if manifest.get("input") != {"name": "input", "dtype": "float32", "shape": ["batch", 3, 224, 224]}:
-        raise ValueError("manifest input must describe dynamic NCHW float32 ResNet input")
-    if manifest.get("output") != {"name": "output", "dtype": "float32", "shape": ["batch", 1000]}:
-        raise ValueError("manifest output must describe dynamic float32 ImageNet logits")
+    check_tensor(manifest, "input")
+    check_tensor(manifest, "output")
     if sha256(model_path) != manifest["sha256"]:
         raise ValueError("model SHA-256 does not match manifest")
     return manifest

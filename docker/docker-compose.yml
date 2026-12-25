@@ -9,8 +9,10 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       CUDA_DB_REQUIRE_GPU: "true"
-      CUDA_DB_MODEL_PATH: /models/resnet50.onnx
-      CUDA_DB_MODEL_MANIFEST: /models/resnet50.manifest.json
+      CUDA_DB_MODEL_PATH: "/models/${CUDA_DB_MODEL_NAME:-resnet50}.onnx"
+      CUDA_DB_MODEL_MANIFEST: "/models/${CUDA_DB_MODEL_NAME:-resnet50}.manifest.json"
+      CUDA_DB_INPUT_SHAPE: "${CUDA_DB_INPUT_SHAPE:-}"
+      CUDA_DB_MAX_IMAGE_PIXELS: "${CUDA_DB_MAX_IMAGE_PIXELS:-25000000}"
       CUDA_DB_MAX_BATCH_SIZE: "${CUDA_DB_MAX_BATCH_SIZE:-8}"
       CUDA_DB_MAX_WAIT_MS: "${CUDA_DB_MAX_WAIT_MS:-5}"
       CUDA_DB_MAX_INFLIGHT_REQUESTS: "${CUDA_DB_MAX_INFLIGHT_REQUESTS:-16}"

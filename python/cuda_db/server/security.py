@@ -9,10 +9,9 @@ import re
 from typing import Any
 
 from ..security.keys import ApiKeyRecord, KEY_ID_PATTERN, load_key_file
-from .admission import ASGIApp, _json_response
+from .admission import ASGIApp, PREDICTION_PATHS, _json_response
 from .observability import log_message
 
-_PREDICTION_PATHS = {"/predict", "/predict/", "/predict/raw", "/predict/raw/"}
 _SECRET_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _DUMMY_DIGEST = "0" * 64
 
@@ -83,7 +82,7 @@ class AuthenticationMiddleware:
         protected = (
             scope["type"] == "http"
             and scope.get("method") == "POST"
-            and scope.get("path") in _PREDICTION_PATHS
+            and scope.get("path") in PREDICTION_PATHS
             and self.authenticator.required
         )
         if not protected:
@@ -96,11 +95,11 @@ class AuthenticationMiddleware:
                 log_message(
                     "authentication_failed",
                     request_id=scope.get("cuda_db.request_id", "-"),
-                    endpoint=_canonical_endpoint(scope.get("path")),
+                    endpoint=PREDICTION_PATHS.get(scope.get("path"), "unknown"),
                 ),
                 extra={
                     "request_id": scope.get("cuda_db.request_id", "-"),
-                    "endpoint": _canonical_endpoint(scope.get("path")),
+                    "endpoint": PREDICTION_PATHS.get(scope.get("path"), "unknown"),
                 },
             )
             await _json_response(
@@ -113,11 +112,3 @@ class AuthenticationMiddleware:
 
         scope["cuda_db.client_key_id"] = key_id
         await self.app(scope, receive, send)
-
-
-def _canonical_endpoint(path: Any) -> str:
-    if path in {"/predict", "/predict/"}:
-        return "/predict"
-    if path in {"/predict/raw", "/predict/raw/"}:
-        return "/predict/raw"
-    return "unknown"

@@ -128,7 +128,8 @@ def _write_reference_and_manifest(model: torch.nn.Module, onnx_path: Path, model
         "opset": OPSET_VERSION,
         "weights": "torchvision.models.ResNet50_Weights.IMAGENET1K_V2",
         "export_versions": {"torch": torch.__version__, "torchvision": torchvision.__version__, "onnx": onnx.__version__},
-        "preprocessing": {"source": "torchvision IMAGENET1K_V2 recommended transforms; API accepts already prepared tensors", "layout": "NCHW", "resize_shorter_edge": 232, "center_crop": 224, "scale": "RGB / 255", "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+        "preprocessing": {"source": "torchvision IMAGENET1K_V2 recommended transforms", "layout": "NCHW", "resize_shorter_edge": 232, "center_crop": 224, "interpolation": "bilinear", "scale": "RGB / 255", "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+        "classification": {"activation": "softmax", "labels": list(torchvision.models.ResNet50_Weights.IMAGENET1K_V2.meta["categories"])},
         "reference": {"file": reference_path.name, "sha256": hashlib.sha256(reference_path.read_bytes()).hexdigest(), "max_abs_logit_error": 0.01},
     }
     manifest_path = onnx_path.with_suffix(".manifest.json")

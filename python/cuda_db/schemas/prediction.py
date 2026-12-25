@@ -1,9 +1,7 @@
 """Request/response bodies for the prediction endpoint.
 
-Deliberately array-in/array-out for now: the milestone this belongs to proves
-the Python -> C++ -> Python round trip, so the payload is a flat float vector
-rather than an encoded image. Image bytes, class names and confidences arrive
-with the real model.
+The JSON request is a flat float vector. Raw tensors and encoded images are sent
+as the request body itself, so they have no schema here.
 """
 
 from __future__ import annotations
@@ -18,7 +16,17 @@ class PredictionRequest(BaseModel):
     )
 
 
+class ClassPrediction(BaseModel):
+    label: str
+    percent: float = Field(..., description="Probability from 0 to 100.")
+    class_index: int = Field(..., description="Position of this class in output.")
+
+
 class PredictionResponse(BaseModel):
     request_id: int = Field(..., description="Scheduler-assigned id for this request.")
+    predictions: list[ClassPrediction] | None = Field(
+        None,
+        description="Most likely classes, best first. Omitted if the model has no labels.",
+    )
     output: list[float] = Field(..., description="Flattened output tensor.")
-    latency_ms: float = Field(..., description="Server-side time spent in predict().")
+    latency_ms: float = Field(..., description="Server-side time from submission to result, including image decoding.")

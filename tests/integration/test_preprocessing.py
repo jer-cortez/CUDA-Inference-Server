@@ -1,107 +1,163 @@
-"""Tests for the CPU preprocessing path.
+"""Tests for manifest-driven image preprocessing. No GPU or model needed.
 
-These need no GPU and no exported model -- they pin down the input contract
-(shape, layout, normalization) that OnnxExecutionEngine depends on, so a change
-here that would silently mis-feed the model fails loudly instead.
+A mistake here still produces a correctly shaped tensor, so these check exact
+values: channel order, crop position, scaling, and orientation.
 """
 
 from __future__ import annotations
 
-import io
-
 import numpy as np
 import pytest
 
+pytest.importorskip("PIL", reason="Pillow is needed to decode images")
+
 from cuda_db.preprocessing.image_utils import (
-    CHANNELS,
-    IMAGENET_MEAN,
-    IMAGENET_STD,
-    TARGET_SIZE,
-    decode_image,
-    preprocess,
-    to_model_input,
+    ImageError,
+    ImagePreprocessor,
+    ImageTooLarge,
+    UnsupportedImageFormat,
 )
 
-pytest.importorskip("PIL", reason="Pillow is needed to decode test images")
+from .images import RESNET, encode, plain, png_claiming
+
+RED_THEN_BLUE = [[[255, 0, 0], [0, 0, 255]]]  # one row, two pixels
 
 
-def _png_bytes(color: tuple[int, int, int], size: int = TARGET_SIZE) -> bytes:
+def load(settings, **options):
+    return ImagePreprocessor.from_manifest(settings, **options)
+
+
+def test_resnet_settings_give_normalized_nchw():
+    preprocess = load(RESNET)
+    assert preprocess.input_shape == (3, 224, 224)
+    tensor = preprocess(encode(np.full((300, 400, 3), (255, 0, 128))))
+    assert tensor.shape == (3 * 224 * 224,)
+    assert tensor.dtype == np.float32 and tensor.flags["C_CONTIGUOUS"]
+    for plane, value, mean, std in zip(
+        tensor.reshape(3, -1), (255, 0, 128), RESNET["mean"], RESNET["std"]
+    ):
+        np.testing.assert_allclose(plane, (value / 255 - mean) / std, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({}, [255, 0, 0, 0, 0, 255]),
+        ({"layout": "NHWC"}, [255, 0, 0, 0, 0, 255]),
+        ({"scale": "BGR"}, [0, 255, 0, 0, 255, 0]),
+        ({"scale": "BGR", "layout": "NHWC"}, [0, 0, 255, 255, 0, 0]),
+        ({"scale": "RGB / 255"}, [1, 0, 0, 0, 0, 1]),
+        ({"mean": [5, 0, 0], "std": [10, 1, 1]}, [25, -0.5, 0, 0, 0, 255]),
+    ],
+)
+def test_channel_order_layout_and_scale(changes, expected):
+    tensor = load(plain([1, 2], **changes))(encode(RED_THEN_BLUE))
+    np.testing.assert_allclose(tensor, expected, atol=1e-5)
+
+
+def test_grayscale_model():
+    preprocess = load(plain([1, 2], scale="GRAY", mean=[0], std=[1]))
+    assert preprocess.input_shape == (1, 1, 2)
+    np.testing.assert_array_equal(preprocess(encode([[[9, 9, 9], [200, 200, 200]]])), [9, 200])
+
+
+def test_center_crop_keeps_proportions_in_both_orientations():
+    settings = plain(0, resize_shorter_edge=4, center_crop=[2, 4], interpolation="nearest")
+    del settings["resize"]
+    preprocess = load(settings)
+    # Each column (then row) holds its own index; the short edge is already 4.
+    wide = np.broadcast_to(np.arange(10)[None, :, None], (4, 10, 3))
+    np.testing.assert_array_equal(preprocess(encode(wide)).reshape(3, 2, 4)[0], [[3, 4, 5, 6]] * 2)
+    tall = wide.transpose(1, 0, 2)
+    np.testing.assert_array_equal(
+        preprocess(encode(tall)).reshape(3, 2, 4)[0], [[4] * 4, [5] * 4]
+    )
+
+
+@pytest.mark.parametrize("mode", ["L", "LA", "P", "RGBA", "1"])
+def test_other_png_modes_become_rgb(mode):
+    white = np.full((4, 4, 3), 255)
+    np.testing.assert_array_equal(load(plain(4))(encode(white, mode=mode)), np.full(48, 255))
+
+
+def test_phone_rotation_tag_is_applied():
+    from PIL import Image
+
+    exif = Image.Exif()
+    exif[0x0112] = 3  # stored upside down
+    data = encode(RED_THEN_BLUE, exif=exif)
+    np.testing.assert_array_equal(load(plain([1, 2]))(data), [0, 255, 0, 0, 255, 0])
+
+
+def test_rejects_other_formats_and_garbage():
+    preprocess = load(plain(4))
+    pixels = np.zeros((4, 4, 3))
+    for data in (b"", b"not an image", encode(pixels, "GIF"), encode(pixels, "BMP")):
+        with pytest.raises(UnsupportedImageFormat):
+            preprocess(data)
+
+
+@pytest.mark.parametrize("format", ["PNG", "JPEG"])
+def test_rejects_truncated_images(format):
+    data = encode(np.random.default_rng(0).integers(0, 255, (64, 64, 3)), format)
+    with pytest.raises(ImageError, match="damaged|could not be read"):
+        load(plain(4))(data[: len(data) // 2])
+
+
+def test_rejects_16_bit_grayscale_instead_of_clipping():
+    import io
+
     from PIL import Image
 
     buffer = io.BytesIO()
-    Image.new("RGB", (size, size), color).save(buffer, format="PNG")
-    return buffer.getvalue()
+    Image.fromarray(np.full((4, 4), 40_000, dtype=np.uint16)).save(buffer, "PNG")
+    with pytest.raises(ImageError, match="16-bit"):
+        load(plain(4))(buffer.getvalue())
 
 
-def test_decode_produces_hwc_uint8():
-    image = decode_image(_png_bytes((10, 20, 30)))
-
-    assert image.shape == (TARGET_SIZE, TARGET_SIZE, CHANNELS)
-    assert image.dtype == np.uint8
-
-
-def test_decode_resizes_and_forces_rgb():
-    """A grayscale or alpha-carrying image must still come out 3-channel at the
-    target size, or the model gets the wrong input shape."""
-    from PIL import Image
-
-    buffer = io.BytesIO()
-    Image.new("L", (64, 100)).save(buffer, format="PNG")
-
-    image = decode_image(buffer.getvalue())
-    assert image.shape == (TARGET_SIZE, TARGET_SIZE, CHANNELS)
+@pytest.mark.filterwarnings("ignore::PIL.Image.DecompressionBombWarning")
+@pytest.mark.parametrize("side", [6_000, 10_000, 60_000])
+def test_rejects_decompression_bombs_from_the_header(side):
+    with pytest.raises(ImageTooLarge):
+        load(RESNET)(png_claiming(side, side))
 
 
-def test_decode_rejects_garbage():
+def test_rejects_strip_that_would_explode_when_resized():
+    strip = encode(np.zeros((1, 20_000, 3)))
+    with pytest.raises(ImageTooLarge, match="narrow"):
+        load(RESNET)(strip)
+
+
+def test_pixel_limit_is_configurable():
+    data = encode(np.zeros((5, 5, 3)))
+    load(plain(4), max_pixels=25)(data)
+    with pytest.raises(ImageTooLarge, match="more than 24"):
+        load(plain(4), max_pixels=24)(data)
+
+
+@pytest.mark.parametrize(
+    "changes,message",
+    [
+        ({"interpolaton": "bicubic"}, "unknown.*interpolaton"),
+        ({"interpolation": "area"}, "interpolation"),
+        ({"scale": "RGB / 127"}, "scale"),
+        ({"scale": None}, "scale"),
+        ({"layout": "CHW"}, "layout"),
+        ({"mean": [0.5]}, "mean"),
+        ({"mean": [float("nan")] * 3}, "mean"),
+        ({"std": [1, 1, 0]}, "std"),
+        ({"center_crop": 300}, "fit"),
+        ({"center_crop": [224]}, "center_crop"),
+        ({"resize_shorter_edge": True}, "resize_shorter_edge"),
+        ({"resize": 224}, "either"),
+    ],
+)
+def test_rejects_unclear_settings(changes, message):
+    with pytest.raises(ValueError, match=message):
+        load({**RESNET, **changes})
+
+
+@pytest.mark.parametrize("missing", sorted(RESNET))
+def test_rejects_missing_settings(missing):
     with pytest.raises(ValueError):
-        decode_image(b"this is not an image")
-
-
-def test_to_model_input_is_flat_chw_float32():
-    image = decode_image(_png_bytes((0, 0, 0)))
-    flat = to_model_input(image)
-
-    assert flat.shape == (CHANNELS * TARGET_SIZE * TARGET_SIZE,)
-    assert flat.dtype == np.float32
-    # The pybind11 layer forcecasts non-contiguous arrays into a temporary,
-    # which would cost a hidden copy on every request.
-    assert flat.flags["C_CONTIGUOUS"]
-
-
-def test_normalization_matches_imagenet_constants():
-    """A solid mid-gray image has a known exact value per channel after
-    normalization, so this catches a wrong constant, a missing /255, or a
-    channel-order mix-up."""
-    value = 128
-    flat = to_model_input(decode_image(_png_bytes((value, value, value))))
-
-    scaled = value / 255.0
-    plane = TARGET_SIZE * TARGET_SIZE
-
-    for channel in range(CHANNELS):
-        expected = (scaled - IMAGENET_MEAN[channel]) / IMAGENET_STD[channel]
-        channel_values = flat[channel * plane : (channel + 1) * plane]
-        np.testing.assert_allclose(channel_values, expected, rtol=1e-5, atol=1e-5)
-
-
-def test_channel_order_is_preserved():
-    """Distinct per-channel values must land in distinct CHW planes -- this is
-    what fails if HWC->CHW is transposed the wrong way."""
-    flat = to_model_input(decode_image(_png_bytes((255, 0, 0))))
-    plane = TARGET_SIZE * TARGET_SIZE
-
-    red = (1.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0]
-    green = (0.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1]
-
-    np.testing.assert_allclose(flat[0], red, rtol=1e-5)
-    np.testing.assert_allclose(flat[plane], green, rtol=1e-5)
-
-
-def test_to_model_input_rejects_wrong_shape():
-    with pytest.raises(ValueError):
-        to_model_input(np.zeros((10, 10, CHANNELS), dtype=np.uint8))
-
-
-def test_preprocess_matches_the_two_step_path():
-    data = _png_bytes((200, 100, 50))
-    np.testing.assert_array_equal(preprocess(data), to_model_input(decode_image(data)))
+        load({key: value for key, value in RESNET.items() if key != missing})

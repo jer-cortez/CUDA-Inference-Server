@@ -11,9 +11,11 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include "cuda_db/engine/execution_engine.hpp"
 #include "cuda_db/scheduler/scheduler.hpp"
@@ -32,8 +34,11 @@ namespace {
 struct RuntimeConfig {
     std::size_t max_batch_size = 8;
     std::int64_t max_wait_ms = 5;
-    std::size_t input_elems = 3 * 224 * 224;
-    std::size_t output_elems = 1000;
+    // Empty/zero means "read it from the model". input_shape excludes the batch
+    // dimension and is only needed for models with a dynamic image size.
+    std::vector<std::int64_t> input_shape;
+    std::size_t input_elems = 0;
+    std::size_t output_elems = 0;
     // Empty means "use the stub engine", which is what keeps the server
     // runnable on a machine with no GPU or no exported model.
     std::string model_path;
@@ -44,10 +49,14 @@ struct RuntimeConfig {
 // purely to give the binding layer something to own.
 class InferenceRuntime {
 public:
-    explicit InferenceRuntime(const RuntimeConfig& config)
+    // By value: make_engine() replaces unset geometry with the model's, and
+    // every member after engine_ depends on the resolved numbers.
+    explicit InferenceRuntime(RuntimeConfig config)
         : engine_{make_engine(config)},
           scheduler_{engine_, to_scheduler_config(config)},
+          input_shape_{config.input_shape},
           input_elems_{config.input_elems},
+          output_elems_{config.output_elems},
           engine_name_{config.model_path.empty() ? "stub" : "onnx"} {
         scheduler_.start();
     }
@@ -96,6 +105,10 @@ public:
     // explicit shutdown() followed by the destructor is fine.
     void shutdown() { scheduler_.stop(); }
 
+    const std::vector<std::int64_t>& input_shape() const noexcept { return input_shape_; }
+    std::size_t input_elems() const noexcept { return input_elems_; }
+    std::size_t output_elems() const noexcept { return output_elems_; }
+
     py::dict stats() const {
         const cuda_db::SchedulerStats snapshot = scheduler_.stats();
         py::dict out;
@@ -122,8 +135,13 @@ private:
     // stub; a non-empty one requires an ONNX-enabled build, and says so
     // explicitly rather than silently serving echoed inputs -- a server that
     // looks healthy while returning fake predictions is the worse failure.
-    static std::shared_ptr<cuda_db::IExecutionEngine> make_engine(const RuntimeConfig& config) {
+    static std::shared_ptr<cuda_db::IExecutionEngine> make_engine(RuntimeConfig& config) {
         if (config.model_path.empty()) {
+            // The stub has no model to ask, and echoes any geometry it is given.
+            if (config.input_elems == 0 || config.output_elems == 0) {
+                throw cuda_db::InferenceError(
+                    "input_elems and output_elems are required without a model");
+            }
             return std::make_shared<cuda_db::StubExecutionEngine>();
         }
 #ifdef CUDA_DB_ENABLE_ONNX
@@ -136,7 +154,14 @@ private:
         // larger one would waste compute on every call. See the measurements in
         // onnx_execution_engine.hpp for why a single shape is required.
         options.batch_buckets = {config.max_batch_size};
-        return std::make_shared<cuda_db::OnnxExecutionEngine>(std::move(options));
+        options.input_shape = config.input_shape;
+        options.input_elems = config.input_elems;
+        options.output_elems = config.output_elems;
+        auto engine = std::make_shared<cuda_db::OnnxExecutionEngine>(std::move(options));
+        config.input_shape = engine->geometry().input_shape;
+        config.input_elems = engine->geometry().input_elems;
+        config.output_elems = engine->geometry().output_elems;
+        return engine;
 #else
         throw std::runtime_error(
             "model_path was set but this build has no ONNX Runtime support; "
@@ -157,7 +182,9 @@ private:
     // construction-time choice.
     std::shared_ptr<cuda_db::IExecutionEngine> engine_;
     cuda_db::Scheduler scheduler_;
+    std::vector<std::int64_t> input_shape_;
     std::size_t input_elems_;
+    std::size_t output_elems_;
     std::string engine_name_;
     std::atomic<std::uint64_t> next_request_id_{0};
 };
@@ -174,26 +201,31 @@ PYBIND11_MODULE(cuda_db_native, m) {
     py::class_<RuntimeConfig>(m, "RuntimeConfig")
         .def(py::init([](std::size_t max_batch_size, std::int64_t max_wait_ms,
                          std::size_t input_elems, std::size_t output_elems,
-                         std::string model_path) {
+                         std::string model_path, std::vector<std::int64_t> input_shape) {
                  RuntimeConfig config;
                  config.max_batch_size = max_batch_size;
                  config.max_wait_ms = max_wait_ms;
                  config.input_elems = input_elems;
                  config.output_elems = output_elems;
                  config.model_path = std::move(model_path);
+                 config.input_shape = std::move(input_shape);
                  return config;
              }),
              py::arg("max_batch_size") = 8, py::arg("max_wait_ms") = 5,
-             py::arg("input_elems") = 3 * 224 * 224, py::arg("output_elems") = 1000,
-             py::arg("model_path") = "")
+             py::arg("input_elems") = 0, py::arg("output_elems") = 0,
+             py::arg("model_path") = "", py::arg("input_shape") = std::vector<std::int64_t>{})
         .def_readwrite("max_batch_size", &RuntimeConfig::max_batch_size)
         .def_readwrite("max_wait_ms", &RuntimeConfig::max_wait_ms)
         .def_readwrite("input_elems", &RuntimeConfig::input_elems)
         .def_readwrite("output_elems", &RuntimeConfig::output_elems)
-        .def_readwrite("model_path", &RuntimeConfig::model_path);
+        .def_readwrite("model_path", &RuntimeConfig::model_path)
+        .def_readwrite("input_shape", &RuntimeConfig::input_shape);
 
     py::class_<InferenceRuntime>(m, "InferenceRuntime")
-        .def(py::init<const RuntimeConfig&>(), py::arg("config"))
+        .def(py::init<RuntimeConfig>(), py::arg("config"))
+        .def_property_readonly("input_shape", &InferenceRuntime::input_shape)
+        .def_property_readonly("input_elems", &InferenceRuntime::input_elems)
+        .def_property_readonly("output_elems", &InferenceRuntime::output_elems)
         .def("predict", &InferenceRuntime::predict, py::arg("input"),
              "Run one request through the batching scheduler and return "
              "(request_id, output). Blocks; call it from a thread-pool "

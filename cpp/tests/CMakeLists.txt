@@ -12,6 +12,7 @@ FetchContent_MakeAvailable(googletest)
 add_executable(cuda_db_tests
     test_request_queue.cpp
     test_scheduler.cpp
+    test_tensor_geometry.cpp
 )
 
 if(CUDA_DB_ENABLE_CUDA)
