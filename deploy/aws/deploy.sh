@@ -23,6 +23,7 @@ Usage: deploy/aws/deploy.sh COMMAND
   validate                  Run the GPU correctness checks
   key generate|revoke ID    Manage API keys; new tokens are saved, not printed
   launch DOMAIN EMAIL       Start public HTTPS, then verify it
+  demo ORIGIN|off           Let one website use the keyless demo, or stop it
   verify                    Check the live API from this machine
   autostop HOURS|off        Change the automatic power-off (1-24, or off)
   logs                      Show recent service logs
@@ -259,13 +260,23 @@ cmd_launch() {
   cmd_verify
 }
 
+cmd_demo() {
+  local origin=${1:-}
+  [ "$origin" = off ] || [[ $origin =~ ^https://([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] \
+    || die "use: demo https://example.com|off (no path or trailing slash)"
+  connect
+  say "Restarting the API with the new demo setting (interrupts it briefly)"
+  run_remote demo "$origin"
+  cmd_verify
+}
+
 http_status() { curl -s -o /dev/null --max-time 15 -w '%{http_code}' "$@" || true; }
 expect() {
   [ "$2" = "$3" ] || die "$1: expected $2, got $3"
   echo "PASS: $1 ($3)"
 }
 cmd_verify() {
-  local domain url token_file="" file tries=0 command_file ca port
+  local domain url demo token_file="" file tries=0 command_file ca port
   connect
   domain=$(on_host "sed -n 's/^CUDA_DB_HOSTNAME=//p' /srv/cuda-db/app/docker/.env") || die "not launched yet"
   url=https://$domain
@@ -279,6 +290,13 @@ cmd_verify() {
   expect "docs are private" 404 "$(http_status "$url/docs")"
   expect "missing key is rejected" 401 "$(http_status -X POST --data-binary x "$url/predict/raw")"
   expect "wrong key is rejected" 401 "$(http_status -X POST -H 'Authorization: Bearer nobody.invalid' --data-binary x "$url/predict/raw")"
+  demo=$(on_host "sed -n 's/^CUDA_DB_DEMO_ORIGINS=//p' /srv/cuda-db/app/docker/.env")
+  if [ -n "$demo" ]; then
+    expect "demo is on for $demo" 200 "$(http_status -H "Origin: $demo" "$url/demo/status")"
+    expect "demo refuses other websites" 403 "$(http_status -H 'Origin: https://other.invalid' "$url/demo/status")"
+  else
+    expect "demo is off" 404 "$(http_status "$url/demo/status")"
+  fi
   for port in 80 8000; do
     if nc -z -G 5 "$address" "$port" >/dev/null 2>&1; then die "port $port is publicly reachable"; fi
     echo "PASS: port $port is closed"
@@ -347,7 +365,7 @@ cmd_destroy() {
 command=${1:-help}
 [ $# -eq 0 ] || shift
 case $command in
-  check|up|status|ship|validate|key|launch|verify|autostop|logs|destroy) "cmd_$command" "$@" ;;
+  check|up|status|ship|validate|key|launch|demo|verify|autostop|logs|destroy) "cmd_$command" "$@" ;;
   stop|start) cmd_power "$command" ;;
   help|-h|--help) usage ;;
   *) usage >&2; exit 2 ;;

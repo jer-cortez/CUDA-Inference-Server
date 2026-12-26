@@ -26,6 +26,31 @@
 }
 
 localhost {
+	@demo {
+		method GET POST OPTIONS
+		path /demo/predict /demo/status
+	}
+
+	handle @demo {
+		request_body {
+			max_size 2MiB
+		}
+
+		reverse_proxy inference:8000 {
+			header_up -Forwarded
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			header_up -X-Real-IP
+			header_up X-Demo-Client {remote_host}
+
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 35s
+			}
+		}
+	}
+
 	@inference {
 		method POST
 		path /predict /predict/raw /predict/image

@@ -14,11 +14,19 @@ before treating it as production-ready.
 ## Security boundary
 
 - Caddy accepts exactly `POST /predict`, `POST /predict/raw` and
-  `POST /predict/image`. Every other method or path, including `/healthz`, `/readyz`, `/docs`, `/redoc`, and
+  `POST /predict/image`. Apart from the demo below, every other method or path, including `/healthz`, `/readyz`, `/docs`, `/redoc`, and
   `/openapi.json`, receives a generic 404 without reaching the application.
+- `/demo/predict` and `/demo/status` are the exception to key-only access, and
+  answer 404 unless `CUDA_DB_DEMO_ORIGINS` names a page origin. The demo takes
+  one photo (2 MiB at most) and returns class names only. It is limited to 10
+  requests a minute per visitor, 60 a minute in total and 2 at once, so it
+  cannot use up the capacity of callers with a key. Caddy sets `X-Demo-Client`
+  to the connecting address, replacing any value the caller sent; the address is
+  used for counting and is not logged. The origin check only stops other sites
+  from borrowing the demo, since a non-browser client can send any origin.
 - The inference container has no host port and is attached only to an internal
   Docker bridge. Caddy joins that bridge and a separate edge bridge.
-- All prediction routes require `Authorization: Bearer <id.secret>`. The key
+- All of these prediction routes require `Authorization: Bearer <id.secret>`. The key
   store contains only SHA-256 digests. Authentication runs before the
   application reads the request body.
 - Uploaded images are untrusted input to a C library (Pillow). Only its JPEG and
@@ -46,7 +54,8 @@ The body and timeout limits reduce accidental resource exhaustion, but they are
 not rate limiting or denial-of-service protection. Apply network-level source
 controls or a carefully configured upstream rate limiter if the pilot threat
 model requires them. Do not trust upstream client-address headers in the
-application.
+application; `X-Demo-Client` is safe only because Caddy overwrites it and the
+inference container cannot be reached any other way.
 
 ## Host and TLS prerequisites
 

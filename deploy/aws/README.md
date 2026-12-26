@@ -50,6 +50,14 @@ To release a new version, commit it and repeat `ship`, `validate` and `launch`.
 Launching briefly interrupts the API. Avoid validating under live traffic,
 because both copies share the GPU.
 
+## Public demo
+
+`deploy/aws/deploy.sh demo https://example.com` lets the page hosted at that
+address use the demo without a key; `demo off` stops it. Both restart the API
+briefly. Later launches keep the setting. The limits are described in
+[docker/SECURITY.md](../../docker/SECURITY.md); check that two visitors on
+different networks get separate allowances after turning it on.
+
 ## Cost controls
 
 - The server powers off 4 hours after every boot, **including after launch**,
@@ -62,6 +70,6 @@ because both copies share the GPU.
 ## Limits
 
 - One server: no failover, and updates cause downtime.
-- No rate limiting, monitoring or alerting. A key holder can occupy all 16
+- No monitoring or alerting, and only the demo is rate limited. A key holder can occupy all 16
   request slots.
 - SSH is open only to the IP that last ran `up`. Rerun `up` if yours changes.

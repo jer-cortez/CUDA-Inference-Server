@@ -20,14 +20,17 @@ Receive = Callable[[], Awaitable[dict[str, Any]]]
 Send = Callable[[dict[str, Any]], Awaitable[None]]
 ASGIApp = Callable[[dict[str, Any], Receive, Send], Awaitable[None]]
 
-# Every route that runs inference, by accepted spelling. Admission, sign-in and
-# audit logging all use this one table: a route missing from it would be public
-# and unbounded, so tests compare it with the router.
+# Every route that needs a key and runs inference, by accepted spelling.
+# Admission, sign-in and audit logging all use this one table: a route missing
+# from it would be public and unbounded, so tests compare it with the router.
 PREDICTION_PATHS = {
     spelling: path
     for path in ("/predict", "/predict/raw", "/predict/image")
     for spelling in (path, path + "/")
 }
+
+# Runs inference without a key, under the limits in demo.py.
+DEMO_PATH = "/demo/predict"
 
 
 class AdmissionController:
@@ -135,7 +138,7 @@ class PredictionAdmissionMiddleware:
         if not (
             scope["type"] == "http"
             and scope.get("method") == "POST"
-            and scope.get("path") in PREDICTION_PATHS
+            and (scope.get("path") in PREDICTION_PATHS or scope.get("path") == DEMO_PATH)
         ):
             await self.app(scope, receive, send)
             return

@@ -24,10 +24,14 @@ import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 
 from ..preprocessing.image_utils import ImageError
-from ..schemas.prediction import PredictionRequest, PredictionResponse
+from ..schemas.prediction import DemoResponse, PredictionRequest, PredictionResponse
+from .admission import DEMO_PATH
+from .demo import DEMO_STATUS_PATH
 from .observability import log_message
 
 router = APIRouter()
+# Included only when the demo is enabled; see demo.py for its limits.
+demo_router = APIRouter()
 logger = logging.getLogger("cuda_db.inference")
 
 # Little-endian float32. Explicit rather than "f4" so the wire format is fixed
@@ -162,6 +166,19 @@ async def predict_image(request: Request) -> PredictionResponse:
         return await _run(decode_and_predict, request)
     except ImageError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+
+
+@demo_router.post(DEMO_PATH, response_model=DemoResponse)
+async def demo_predict(request: Request) -> DemoResponse:
+    """The same prediction as /predict/image, without the raw scores."""
+    result = await predict_image(request)
+    return DemoResponse(predictions=result.predictions, latency_ms=result.latency_ms)
+
+
+@demo_router.get(DEMO_STATUS_PATH)
+async def demo_status(request: Request) -> dict:
+    """Lets the page tell "switched off" from "ready" before anyone uploads."""
+    return await readyz(request)
 
 
 @router.get("/healthz")

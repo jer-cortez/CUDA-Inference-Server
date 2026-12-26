@@ -31,9 +31,10 @@ from ..config import RuntimeSettings
 from ..labels import ClassLabels
 from ..preprocessing.image_utils import ImagePreprocessor
 from .admission import AdmissionController, PredictionAdmissionMiddleware
+from .demo import DemoMiddleware, DemoRateLimiter
 from .executor import make_executor
 from .observability import RequestLoggingMiddleware, log_message
-from .routes import RAW_ITEMSIZE, router
+from .routes import RAW_ITEMSIZE, demo_router, router
 from .security import ApiKeyAuthenticator, AuthenticationMiddleware
 
 logger = logging.getLogger("cuda_db.server")
@@ -125,6 +126,12 @@ def create_app(settings: RuntimeSettings | None = None) -> FastAPI:
                 app.state.class_labels = ClassLabels.from_manifest(
                     manifest["classification"], resolved.output_elems
                 )
+            if settings.demo_origins and (
+                app.state.image_preprocessor is None or app.state.class_labels is None
+            ):
+                raise RuntimeError(
+                    "the demo needs a manifest with preprocessing and classification sections"
+                )
 
             startup_probe = executor.submit(
                 runtime.predict, np.zeros(resolved.input_elems, dtype=np.float32)
@@ -177,11 +184,23 @@ def create_app(settings: RuntimeSettings | None = None) -> FastAPI:
         max_request_bytes=settings.max_request_bytes,
         request_timeout_ms=settings.request_timeout_ms,
     )
+    # Always installed: with no origins it answers 404 for the demo's paths
+    # before admission would reserve a slot or read a body.
+    app.add_middleware(
+        DemoMiddleware,
+        origins=settings.demo_origins,
+        client_header=settings.demo_client_header,
+        limiter=DemoRateLimiter(
+            settings.demo_visitor_per_minute, settings.demo_total_per_minute
+        ),
+    )
     app.add_middleware(AuthenticationMiddleware, authenticator=authenticator)
     # Added last so Starlette makes it the outermost user middleware. It sees
     # authentication and admission rejections as well as routed responses.
     app.add_middleware(RequestLoggingMiddleware)
     app.include_router(router)
+    if settings.demo_origins:
+        app.include_router(demo_router)
 
     @app.exception_handler(InferenceError)
     async def _inference_error(request: Request, exc: InferenceError) -> JSONResponse:

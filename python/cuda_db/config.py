@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass
 
 from .preprocessing.image_utils import DEFAULT_MAX_IMAGE_PIXELS
@@ -66,6 +67,12 @@ def _env_bool(name: str, default: bool) -> bool:
     )
 
 
+# Browsers send no path or trailing slash; plain http is for local preview only.
+_ORIGIN_PATTERN = re.compile(
+    r"https://[a-z0-9.-]+(:\d+)?|http://(localhost|127\.0\.0\.1)(:\d+)?"
+)
+
+
 @dataclass(frozen=True)
 class RuntimeSettings:
     max_batch_size: int = 8
@@ -112,6 +119,13 @@ class RuntimeSettings:
     require_auth: bool = False
     api_keys_file: str = ""
     deployment_mode: bool = False
+    # Page origins allowed to use the keyless demo route. Empty turns it off.
+    demo_origins: tuple[str, ...] = ()
+    demo_visitor_per_minute: int = 10
+    demo_total_per_minute: int = 60
+    # Header holding the visitor's address when a proxy sits in front. Set it
+    # only if that proxy overwrites the header, or visitors can forge it.
+    demo_client_header: str = ""
 
     def __post_init__(self) -> None:
         if self.input_shape is not None:
@@ -140,12 +154,19 @@ class RuntimeSettings:
             "max_inflight_requests": self.max_inflight_requests,
             "max_request_bytes": self.max_request_bytes,
             "max_image_pixels": self.max_image_pixels,
+            "demo_visitor_per_minute": self.demo_visitor_per_minute,
+            "demo_total_per_minute": self.demo_total_per_minute,
         }
         for name, value in positive.items():
             if value is not None and value < 1:
                 raise ValueError(f"{name} must be >= 1, got {value}")
         if self.max_wait_ms < 0:
             raise ValueError(f"max_wait_ms must be >= 0, got {self.max_wait_ms}")
+        for origin in self.demo_origins:
+            if not _ORIGIN_PATTERN.fullmatch(origin):
+                raise ValueError(
+                    f"demo origin must look like https://example.com, got {origin!r}"
+                )
         if self.require_gpu and not self.model_path:
             raise ValueError("require_gpu=true requires a non-empty model_path")
         if (self.require_auth or self.deployment_mode) and not self.api_keys_file:
@@ -177,4 +198,12 @@ class RuntimeSettings:
             require_auth=_env_bool("CUDA_DB_REQUIRE_AUTH", False),
             api_keys_file=_env_str("CUDA_DB_API_KEYS_FILE", ""),
             deployment_mode=_env_bool("CUDA_DB_DEPLOYMENT_MODE", False),
+            demo_origins=tuple(
+                part.strip()
+                for part in _env_str("CUDA_DB_DEMO_ORIGINS", "").split(",")
+                if part.strip()
+            ),
+            demo_visitor_per_minute=_env_int("CUDA_DB_DEMO_VISITOR_PER_MINUTE", 10),
+            demo_total_per_minute=_env_int("CUDA_DB_DEMO_TOTAL_PER_MINUTE", 60),
+            demo_client_header=_env_str("CUDA_DB_DEMO_CLIENT_HEADER", ""),
         )

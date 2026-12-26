@@ -1,0 +1,74 @@
+{
+  "cat": {
+    "predictions": [
+      {
+        "label": "Egyptian cat",
+        "percent": 29.17
+      },
+      {
+        "label": "tabby",
+        "percent": 8.29
+      },
+      {
+        "label": "tiger cat",
+        "percent": 5.46
+      },
+      {
+        "label": "lynx",
+        "percent": 0.79
+      },
+      {
+        "label": "remote control",
+        "percent": 0.19
+      }
+    ]
+  },
+  "coffee": {
+    "predictions": [
+      {
+        "label": "espresso",
+        "percent": 50.82
+      },
+      {
+        "label": "cup",
+        "percent": 1.71
+      },
+      {
+        "label": "coffee mug",
+        "percent": 0.38
+      },
+      {
+        "label": "consomme",
+        "percent": 0.32
+      },
+      {
+        "label": "chocolate sauce",
+        "percent": 0.24
+      }
+    ]
+  },
+  "rocket": {
+    "predictions": [
+      {
+        "label": "drilling platform",
+        "percent": 19.45
+      },
+      {
+        "label": "missile",
+        "percent": 10.87
+      },
+      {
+        "label": "projectile",
+        "percent": 7.05
+      },
+      {
+        "label": "crane",
+        "percent": 2.69
+      },
+      {
+        "label": "space shuttle",
+        "percent": 0.49
+      }
+    ]
+  }
+}

@@ -30,3 +30,8 @@ class PredictionResponse(BaseModel):
     )
     output: list[float] = Field(..., description="Flattened output tensor.")
     latency_ms: float = Field(..., description="Server-side time from submission to result, including image decoding.")
+
+
+class DemoResponse(BaseModel):
+    predictions: list[ClassPrediction]
+    latency_ms: float
