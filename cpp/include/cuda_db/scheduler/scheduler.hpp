@@ -14,9 +14,9 @@
 namespace cuda_db {
 struct SchedulerConfig {
     std::size_t max_batch_size = 1;
-    // Defaults to the same 5ms the Python layer uses, so a default-constructed
-    // config batches rather than serving every request the instant it lands.
-    std::chrono::milliseconds max_wait{5};
+    // Same default as the Python layer. With 0 a batch is whatever arrived while
+    // the engine was busy with the previous one.
+    std::chrono::milliseconds max_wait{0};
     std::size_t input_elems = 0;
     std::size_t output_elems = 0;
 };

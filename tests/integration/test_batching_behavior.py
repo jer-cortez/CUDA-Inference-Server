@@ -88,3 +88,9 @@ async def test_batch_size_one_config_still_serves_correctly(client_for):
     assert all(response.status_code == 200 for response in responses)
     assert stats["max_batch_size_seen"] == 1
     assert stats["total_batches"] == 8
+
+
+async def test_default_settings_do_not_make_a_lone_request_wait(monkeypatch):
+    monkeypatch.delenv("CUDA_DB_MAX_WAIT_MS", raising=False)
+    assert RuntimeSettings().max_wait_ms == 0
+    assert RuntimeSettings.from_env().max_wait_ms == 0

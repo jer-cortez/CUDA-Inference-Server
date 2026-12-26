@@ -33,7 +33,7 @@ namespace {
 // binding boundary usefully.
 struct RuntimeConfig {
     std::size_t max_batch_size = 8;
-    std::int64_t max_wait_ms = 5;
+    std::int64_t max_wait_ms = 0;
     // Empty/zero means "read it from the model". input_shape excludes the batch
     // dimension and is only needed for models with a dynamic image size.
     std::vector<std::int64_t> input_shape;
@@ -209,7 +209,7 @@ PYBIND11_MODULE(cuda_db_native, m) {
                  config.input_shape = std::move(input_shape);
                  return config;
              }),
-             py::arg("max_batch_size") = 8, py::arg("max_wait_ms") = 5,
+             py::arg("max_batch_size") = 8, py::arg("max_wait_ms") = 0,
              py::arg("input_elems") = 0, py::arg("output_elems") = 0,
              py::arg("model_path") = "", py::arg("input_shape") = std::vector<std::int64_t>{})
         .def_readwrite("max_batch_size", &RuntimeConfig::max_batch_size)

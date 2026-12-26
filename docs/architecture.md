@@ -54,7 +54,9 @@ A `std::deque` behind a mutex and condition variable. `wait_and_drain` is the
 whole batching primitive, in two phases:
 
 1. Park until the queue is non-empty (or shutdown).
-2. Then wait up to `max_wait` for the queue to reach `max_batch_size`.
+2. Then wait up to `max_wait` for the queue to reach `max_batch_size`. With the
+   default of 0 this phase is skipped: requests that arrive while the engine is
+   busy form the next batch.
 
 The two phases exist so the batching window is timed **from the first arrival**,
 not from when the worker happened to call in. A single `wait_for` would start the
@@ -65,7 +67,7 @@ there is a test asserting the worker does not wake when nothing is queued.
 
 *Why a plain mutex rather than a lock-free queue:* batching windows are
 milliseconds and there is one consumer. A lock-free MPMC queue would add real
-complexity to save microseconds that the 5 ms window makes irrelevant.
+complexity to save microseconds next to milliseconds of inference.
 
 ### Scheduler — `cpp/src/scheduler/scheduler.cpp`
 
@@ -216,9 +218,18 @@ omitted and `output` is returned as before.
 Percentages are the model's own confidence, which is not the same as its
 accuracy: a picture of something it was never trained on still gets an answer.
 
-`max_wait_ms` is the main tuning knob in principle, but measurement showed
-widening it past the default does not help here: it fills batches from 7.0 to
-7.9 of 8 while adding wait time, and net throughput falls.
+`max_wait_ms` trades light-traffic latency for heavy-traffic throughput, and
+defaults to 0. Measured on a Tesla T4 (`g4dn.xlarge`, ResNet-50,
+`max_batch_size=8`, load generator on the same host, mean of two 10-second runs):
+
+| concurrency | 0 ms | 5 ms |
+|---|---|---|
+| 1 | **125 req/s** | 75 req/s |
+| 4 | **253 req/s** | 165 req/s |
+| 8 | **232 req/s** | 200 req/s |
+| 16 | 210 req/s | **252 req/s** |
+
+Set `CUDA_DB_MAX_WAIT_MS=5` for a server that is steadily busy.
 
 The load-test admission limit must be at least the concurrency under test unless
 the purpose is to measure overload rejection. Settings are validated at startup;

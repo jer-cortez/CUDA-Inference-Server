@@ -69,7 +69,10 @@ def _env_bool(name: str, default: bool) -> bool:
 @dataclass(frozen=True)
 class RuntimeSettings:
     max_batch_size: int = 8
-    max_wait_ms: int = 5
+    # How long the first request in a batch waits for company. 0 starts it as soon
+    # as the engine is free; requests that arrive meanwhile form the next batch.
+    # Raising it helps only under steady heavy load (see docs/architecture.md).
+    max_wait_ms: int = 0
     # Tensor geometry per request. Leave unset to use the model's own image
     # size and class count; anything set must agree with the model or startup
     # fails. input_shape excludes the batch dimension and is only required for
@@ -159,7 +162,7 @@ class RuntimeSettings:
     def from_env(cls) -> "RuntimeSettings":
         return cls(
             max_batch_size=_env_int("CUDA_DB_MAX_BATCH_SIZE", 8),
-            max_wait_ms=_env_int("CUDA_DB_MAX_WAIT_MS", 5),
+            max_wait_ms=_env_int("CUDA_DB_MAX_WAIT_MS", 0),
             input_elems=_env_optional_int("CUDA_DB_INPUT_ELEMS"),
             output_elems=_env_optional_int("CUDA_DB_OUTPUT_ELEMS"),
             input_shape=_env_shape("CUDA_DB_INPUT_SHAPE"),
